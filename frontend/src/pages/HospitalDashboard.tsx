@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import { LeafletMap } from '../components/LeafletMap';
+import { isValidCoordinate } from '../services/locationService';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 import { HeartbeatLoader } from '../components/ui/HeartbeatLoader';
 import { ConfirmationModal } from '../components/ui/ConfirmationModal';
@@ -44,7 +45,14 @@ import {
   Droplets,
   Sliders,
   History,
-  BarChart3
+  BarChart3,
+  Building2,
+  Navigation,
+  Save,
+  MapPin,
+  Globe,
+  Award,
+  Shield,
 } from 'lucide-react';
 import { AnalyticsReportingView } from '../components/admin/AnalyticsReportingView';
 
@@ -54,8 +62,37 @@ export const HospitalDashboard: React.FC = () => {
 
   // Active dashboard view tab
   const [activeDashboardTab, setActiveDashboardTab] = useState<
-    'DISPATCHES' | 'BEDS' | 'BOOKINGS' | 'APPOINTMENTS_DOCTORS' | 'CLEANING' | 'QUEUE' | 'FLEET' | 'ROSTER' | 'ANALYTICS'
+    'DISPATCHES' | 'BEDS' | 'PROFILE_FACILITIES' | 'BOOKINGS' | 'APPOINTMENTS_DOCTORS' | 'CLEANING' | 'QUEUE' | 'FLEET' | 'ROSTER' | 'ANALYTICS'
   >('BEDS');
+
+  // Hospital Profile & Information Management (Phase 4)
+  const [hospitalProfile, setHospitalProfile] = useState<any | null>(null);
+  const [loadingProfile, setLoadingProfile] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileMsg, setProfileMsg] = useState('');
+  const [profName, setProfName] = useState('');
+  const [profContactNumber, setProfContactNumber] = useState('');
+  const [profEmergencyDeskPhone, setProfEmergencyDeskPhone] = useState('');
+  const [profAddress, setProfAddress] = useState('');
+  const [profCity, setProfCity] = useState('Nagpur');
+  const [profState, setProfState] = useState('Maharashtra');
+  const [profLocality, setProfLocality] = useState('');
+  const [profLat, setProfLat] = useState('21.1458');
+  const [profLng, setProfLng] = useState('79.0882');
+  const [profWebsite, setProfWebsite] = useState('');
+  const [profFacilityType, setProfFacilityType] = useState('Multi-Specialty Hospital');
+  const [profRegistrationNumber, setProfRegistrationNumber] = useState('');
+  const [profSpecialties, setProfSpecialties] = useState<string[]>([]);
+  const [newSpecialtyInput, setNewSpecialtyInput] = useState('');
+  const [profOperatingEmergency, setProfOperatingEmergency] = useState('24x7 Emergency Services Active');
+  const [profOperatingOpd, setProfOperatingOpd] = useState('08:00 AM - 08:00 PM (Mon - Sat)');
+  const [profOperatingTrauma, setProfOperatingTrauma] = useState('24x7 Continuous Standby');
+  const [profSupportedFacilities, setProfSupportedFacilities] = useState<string[]>([]);
+  const [newFacilityInput, setNewFacilityInput] = useState('');
+
+  // Dispatches history view toggle
+  const [dispatchesViewMode, setDispatchesViewMode] = useState<'ACTIVE_RIGS' | 'PAST_HANDOVERS'>('ACTIVE_RIGS');
+  const [completedHandovers, setCompletedHandovers] = useState<any[]>([]);
 
   // ER Beds & Clinical Capacity State
   const [bedsList, setBedsList] = useState<any[]>([]);
@@ -127,11 +164,21 @@ export const HospitalDashboard: React.FC = () => {
 
   // Inbound ER Dispatches & Ambulances State
   const [emergencies, setEmergies] = useState<any[]>([]);
+  const [hospitalNotifications, setHospitalNotifications] = useState<any[]>([]);
   const [selectedEmergency, setSelectedEmergency] = useState<any>(null);
+  const [acknowledgingId, setAcknowledgingId] = useState<string | null>(null);
+  const [handoverLoadingId, setHandoverLoadingId] = useState<string | null>(null);
   const [assigningBayModal, setAssigningBayModal] = useState<any>(null);
   const [selectedBayToAssign, setSelectedBayToAssign] = useState('ER Trauma Bay 1');
   const [selectedDoctorForBay, setSelectedDoctorForBay] = useState('Dr. Sarah Connor (Trauma Surgeon)');
   const [savingBayAssignment, setSavingBayAssignment] = useState(false);
+
+  // Emergency Rejection / Diversion State
+  const [showRejectModal, setShowRejectModal] = useState(false);
+  const [rejectEmergencyTarget, setRejectEmergencyTarget] = useState<any | null>(null);
+  const [rejectReason, setRejectReason] = useState('ICU / Critical Care at Full Capacity');
+  const [rejectNotes, setRejectNotes] = useState('');
+  const [rejectLoading, setRejectLoading] = useState(false);
 
   // Specialist clinic queue states
   const [queueEntries, setQueueEntries] = useState<any[]>([]);
@@ -223,13 +270,125 @@ export const HospitalDashboard: React.FC = () => {
 
   const fetchIncomingRequests = async () => {
     try {
-      const activeTrip = await apiFetch('/requests/active');
-      if (activeTrip) {
-        setEmergies([activeTrip]);
-        setSelectedEmergency(activeTrip);
+      const data = await apiFetch('/hospitals/emergencies');
+      const allRequests = Array.isArray(data?.requests) ? data.requests : [];
+      const activeList = Array.isArray(data?.activeRequests)
+        ? data.activeRequests
+        : allRequests.filter(
+            (r: any) => !['COMPLETED', 'CANCELLED', 'REJECTED', 'FAILED', 'NO_ELIGIBLE_AMBULANCE'].includes(r.status) &&
+            r.hospitalHandoverStatus !== 'HANDOVER_COMPLETE' &&
+            r.hospitalHandoverStatus !== 'ADMITTED'
+          );
+      const historyList = Array.isArray(data?.historyRequests)
+        ? data.historyRequests
+        : allRequests.filter(
+            (r: any) =>
+              ['COMPLETED', 'CANCELLED', 'REJECTED'].includes(r.status) ||
+              r.hospitalHandoverStatus === 'HANDOVER_COMPLETE' ||
+              r.hospitalHandoverStatus === 'ADMITTED'
+          );
+
+      setEmergies(activeList);
+      setCompletedHandovers(historyList);
+      setHospitalNotifications(Array.isArray(data?.notifications) ? data.notifications : []);
+      setSelectedEmergency((curr: any) => {
+        if (curr) {
+          const updatedMatch = activeList.find((e: any) => e.id === curr.id);
+          if (updatedMatch) return updatedMatch;
+        }
+        return activeList[0] || null;
+      });
+    } catch (err) {
+      try {
+        const activeTrip = await apiFetch('/requests/active');
+        if (activeTrip) {
+          setEmergies([activeTrip]);
+          setSelectedEmergency(activeTrip);
+        } else {
+          setEmergies([]);
+          setSelectedEmergency(null);
+        }
+      } catch (fallbackErr) {
+        console.error('Error fetching incoming requests:', fallbackErr);
+      }
+    }
+  };
+
+  const fetchHospitalProfile = async () => {
+    setLoadingProfile(true);
+    try {
+      const res = await apiFetch('/hospitals/profile/current');
+      if (res?.hospital) {
+        const h = res.hospital;
+        setHospitalProfile(h);
+        setProfName(h.name || '');
+        setProfContactNumber(h.contactNumber || '');
+        setProfEmergencyDeskPhone(h.emergencyDeskPhone || h.contactNumber || '');
+        setProfAddress(h.address || '');
+        setProfCity(h.city || 'Nagpur');
+        setProfState(h.state || 'Maharashtra');
+        setProfLocality(h.locality || '');
+        setProfLat(String(h.lat || '21.1458'));
+        setProfLng(String(h.lng || '79.0882'));
+        setProfWebsite(h.website || '');
+        setProfFacilityType(h.facilityType || 'Multi-Specialty Hospital');
+        setProfRegistrationNumber(h.registrationNumber || '');
+        setProfSpecialties(Array.isArray(h.specialties) ? h.specialties : []);
+        setProfOperatingEmergency(h.operatingHours?.emergency || '24x7 Emergency Services Active');
+        setProfOperatingOpd(h.operatingHours?.opd || '08:00 AM - 08:00 PM (Mon - Sat)');
+        setProfOperatingTrauma(h.operatingHours?.traumaDesk || '24x7 Continuous Standby');
+        setProfSupportedFacilities(Array.isArray(h.supportedFacilities) ? h.supportedFacilities : []);
       }
     } catch (err) {
-      console.error('Error fetching incoming requests:', err);
+      console.error('Failed to load hospital profile:', err);
+    } finally {
+      setLoadingProfile(false);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingProfile(true);
+    setProfileMsg('');
+
+    try {
+      const res = await apiFetch('/hospitals/profile/current', {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: profName.trim(),
+          contactNumber: profContactNumber.trim(),
+          emergencyDeskPhone: profEmergencyDeskPhone.trim(),
+          address: profAddress.trim(),
+          city: profCity.trim(),
+          state: profState.trim(),
+          locality: profLocality.trim() || undefined,
+          lat: parseFloat(profLat) || 21.1458,
+          lng: parseFloat(profLng) || 79.0882,
+          website: profWebsite.trim() || undefined,
+          facilityType: profFacilityType,
+          registrationNumber: profRegistrationNumber.trim() || undefined,
+          specialties: profSpecialties,
+          operatingHours: {
+            emergency: profOperatingEmergency.trim(),
+            opd: profOperatingOpd.trim(),
+            traumaDesk: profOperatingTrauma.trim(),
+          },
+          supportedFacilities: profSupportedFacilities,
+        }),
+      });
+
+      if (res?.hospital) {
+        setHospitalProfile(res.hospital);
+        if (updateUser && user?.hospital) {
+          updateUser({ ...user, hospital: { ...user.hospital, ...res.hospital } });
+        }
+      }
+      setProfileMsg('Hospital facility credentials & clinical profile updated successfully.');
+      setTimeout(() => setProfileMsg(''), 4500);
+    } catch (err: any) {
+      alert(err.message || 'Failed to update hospital profile');
+    } finally {
+      setSavingProfile(false);
     }
   };
 
@@ -238,6 +397,7 @@ export const HospitalDashboard: React.FC = () => {
     fetchBeds();
     fetchBookings();
     fetchIncomingRequests();
+    fetchHospitalProfile();
   }, []);
 
   // Tab switch data loaders
@@ -257,6 +417,8 @@ export const HospitalDashboard: React.FC = () => {
     } else if (activeDashboardTab === 'DISPATCHES') {
       fetchIncomingRequests();
       fetchBeds();
+    } else if (activeDashboardTab === 'PROFILE_FACILITIES') {
+      fetchHospitalProfile();
     }
   }, [activeDashboardTab]);
 
@@ -268,21 +430,24 @@ export const HospitalDashboard: React.FC = () => {
 
     socket.emit('hospital:register', user?.id);
 
-    // Live ER new incoming emergency
-    socket.on('hospital:new_emergency', (data: any) => {
-      const newEmergency = {
-        ...data.request,
-        patient: {
-          name: data.patientName,
-          phone: data.patientPhone,
-          patientProfile: data.patientProfile,
-        },
-      };
-      setEmergies((prev) => {
-        if (prev.some((e) => e.id === newEmergency.id)) return prev;
-        return [newEmergency, ...prev];
-      });
-      setSelectedEmergency((curr: any) => curr || newEmergency);
+    // Live ER new incoming emergency (legacy + canonical)
+    const handleInboundEmergency = (data: any) => {
+      if (data?.request) {
+        const newEmergency = {
+          ...data.request,
+          patient: data.request.patient || {
+            name: data.patientName,
+            phone: data.patientPhone,
+            patientProfile: data.patientProfile,
+          },
+        };
+        setEmergies((prev) => {
+          if (prev.some((e) => e.id === newEmergency.id)) return prev;
+          return [newEmergency, ...prev];
+        });
+        setSelectedEmergency((curr: any) => curr || newEmergency);
+      }
+      fetchIncomingRequests();
 
       // Alert audio
       try {
@@ -296,7 +461,23 @@ export const HospitalDashboard: React.FC = () => {
         osc.start();
         osc.stop(audioCtx.currentTime + 0.4);
       } catch (e) {}
+    };
+
+    socket.on('hospital:new_emergency', handleInboundEmergency);
+    socket.on('hospital_notified', handleInboundEmergency);
+    socket.on('driver_accepted', () => fetchIncomingRequests());
+    socket.on('driver_assigned', () => fetchIncomingRequests());
+    socket.on('patient_picked_up', () => fetchIncomingRequests());
+    socket.on('hospital_acknowledged', () => fetchIncomingRequests());
+    socket.on('hospital:emergency_acknowledged', () => fetchIncomingRequests());
+    socket.on('hospital_rejected', () => fetchIncomingRequests());
+    socket.on('hospital:emergency_rejected', () => fetchIncomingRequests());
+    socket.on('emergency_completed', () => {
+      fetchIncomingRequests();
+      fetchBeds();
     });
+    socket.on('emergency_cancelled', () => fetchIncomingRequests());
+    socket.on('emergency:cancelled', () => fetchIncomingRequests());
 
     // Driver claimed
     socket.on('hospital:emergency_claimed', (data: any) => {
@@ -308,34 +489,43 @@ export const HospitalDashboard: React.FC = () => {
     // Status changed
     socket.on('hospital:emergency_status_changed', (data: any) => {
       const req = data.request;
-      if (req.status === 'COMPLETED' || req.status === 'REJECTED') {
+      if (req && (req.status === 'COMPLETED' || req.status === 'REJECTED' || req.status === 'CANCELLED')) {
         setEmergies((prev) => prev.filter((e) => e.id !== req.id));
         setSelectedEmergency((curr: any) => (curr?.id === req.id ? null : curr));
         fetchBeds();
-      } else {
+      } else if (req) {
         setEmergies((prev) => prev.map((e) => (e.id === req.id ? { ...e, ...req } : e)));
       }
     });
 
-    // Driver location update
-    socket.on('driver:location_changed', (data: any) => {
-      setSelectedEmergency((curr: any) => {
-        if (curr && curr.driver && curr.driver.ambulance) {
-          return {
-            ...curr,
-            driver: {
-              ...curr.driver,
-              ambulance: {
-                ...curr.driver.ambulance,
-                currentLat: data.lat,
-                currentLng: data.lng,
-              },
-            },
-          };
-        }
-        return curr;
-      });
-    });
+    // Driver location update (legacy + canonical)
+    const handleDriverLocation = (data: any) => {
+      if (typeof data?.lat !== 'number' || typeof data?.lng !== 'number') return;
+      const patchAmbulance = (emg: any) => {
+        if (!emg) return emg;
+        const matchesDriver = !data.driverId || emg.driverId === data.driverId;
+        const matchesReq = !data.requestId || emg.id === data.requestId;
+        if (!matchesDriver && !matchesReq) return emg;
+        return {
+          ...emg,
+          ambulance: emg.ambulance
+            ? { ...emg.ambulance, currentLat: data.lat, currentLng: data.lng, lastUpdated: data.timestamp || new Date().toISOString() }
+            : emg.ambulance,
+          driver: emg.driver?.ambulance
+            ? {
+                ...emg.driver,
+                ambulance: { ...emg.driver.ambulance, currentLat: data.lat, currentLng: data.lng },
+              }
+            : emg.driver,
+        };
+      };
+      setEmergies((prev) => prev.map(patchAmbulance));
+      setSelectedEmergency((curr: any) => patchAmbulance(curr));
+    };
+
+    socket.on('driver:location_changed', handleDriverLocation);
+    socket.on('ambulance:location', handleDriverLocation);
+    socket.on('driver_location_updated', handleDriverLocation);
 
     // Real-time bed updates
     socket.on('hospital:bed_updated', () => {
@@ -353,10 +543,23 @@ export const HospitalDashboard: React.FC = () => {
     });
 
     return () => {
-      socket.off('hospital:new_emergency');
+      socket.off('hospital:new_emergency', handleInboundEmergency);
+      socket.off('hospital_notified', handleInboundEmergency);
+      socket.off('driver_accepted');
+      socket.off('driver_assigned');
+      socket.off('patient_picked_up');
+      socket.off('hospital_acknowledged');
+      socket.off('hospital:emergency_acknowledged');
+      socket.off('hospital_rejected');
+      socket.off('hospital:emergency_rejected');
+      socket.off('emergency_completed');
+      socket.off('emergency_cancelled');
+      socket.off('emergency:cancelled');
       socket.off('hospital:emergency_claimed');
       socket.off('hospital:emergency_status_changed');
-      socket.off('driver:location_changed');
+      socket.off('driver:location_changed', handleDriverLocation);
+      socket.off('ambulance:location', handleDriverLocation);
+      socket.off('driver_location_updated', handleDriverLocation);
       socket.off('hospital:bed_updated');
       socket.off('hospital:booking_created');
       socket.off('hospital:booking_updated');
@@ -616,6 +819,64 @@ export const HospitalDashboard: React.FC = () => {
     }
   };
 
+  const handleAcknowledgeEmergency = async (requestId: string) => {
+    setAcknowledgingId(requestId);
+    try {
+      await apiFetch(`/hospitals/requests/${requestId}/acknowledge`, {
+        method: 'POST',
+        body: JSON.stringify({ notes: 'Acknowledged by ER Desk' }),
+      });
+      await fetchIncomingRequests();
+    } catch (err: any) {
+      alert(err.message || 'Failed to acknowledge emergency');
+    } finally {
+      setAcknowledgingId(null);
+    }
+  };
+
+  const handleRejectEmergency = async () => {
+    if (!rejectEmergencyTarget) return;
+    setRejectLoading(true);
+    try {
+      await apiFetch(`/hospitals/requests/${rejectEmergencyTarget.id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: rejectReason,
+          notes: rejectNotes || undefined,
+        }),
+      });
+      setShowRejectModal(false);
+      setRejectEmergencyTarget(null);
+      setRejectNotes('');
+      await fetchIncomingRequests();
+    } catch (err: any) {
+      alert(err.message || 'Failed to initiate emergency diversion / rejection');
+    } finally {
+      setRejectLoading(false);
+    }
+  };
+
+  const handleHandoverEmergency = async (
+    requestId: string,
+    handoverStatus: 'ARRIVED_AT_ER' | 'HANDOVER_COMPLETE'
+  ) => {
+    setHandoverLoadingId(requestId);
+    try {
+      await apiFetch(`/hospitals/requests/${requestId}/handover`, {
+        method: 'POST',
+        body: JSON.stringify({
+          handoverStatus,
+          completeTrip: handoverStatus === 'HANDOVER_COMPLETE',
+        }),
+      });
+      await Promise.all([fetchIncomingRequests(), fetchBeds()]);
+    } catch (err: any) {
+      alert(err.message || 'Failed to update handover status');
+    } finally {
+      setHandoverLoadingId(null);
+    }
+  };
+
   // -------------------------------------------------------------
   // Fleet & Roster Actions
   // -------------------------------------------------------------
@@ -831,14 +1092,24 @@ export const HospitalDashboard: React.FC = () => {
           <div>
             <div className="flex items-center gap-2">
               <span className="text-base font-black tracking-tight text-slate-900 dark:text-white">
-                {user?.hospital?.name || 'LifeLink Regional Medical Center'}
+                {hospitalProfile?.name || user?.hospital?.name || 'LifeLink Regional Medical Center'}
               </span>
-              <span className="px-2 py-0.5 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px] font-bold rounded-full border border-emerald-500/20 uppercase font-mono">
-                ER Active Station
+              <span className={`px-2.5 py-0.5 text-[10px] font-extrabold rounded-full border uppercase font-mono ${
+                (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'VERIFIED'
+                  ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                  : (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'REJECTED'
+                  ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
+                  : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
+              }`}>
+                {(hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'VERIFIED'
+                  ? '✓ Verified Partner Facility'
+                  : (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'REJECTED'
+                  ? '❌ Verification Rejected'
+                  : '⏳ Verification: Pending Review'}
               </span>
             </div>
             <span className="text-[11px] text-slate-500 dark:text-slate-400 block font-medium">
-              Administrative Operations Console · {user?.name || 'Hospital Admin'}
+              Administrative Operations Console · {user?.name || 'Hospital Admin'} · Geofence: Nagpur, MH
             </span>
           </div>
         </div>
@@ -856,89 +1127,195 @@ export const HospitalDashboard: React.FC = () => {
       </header>
 
       {/* -------------------------------------------------------------
-          Live Clinical KPI Ribbon
+          Live Clinical KPI Ribbon (Phase 4: Real operational statistics)
           ------------------------------------------------------------- */}
-      <section className="bg-slate-100/70 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800/80 px-6 py-3 transition-colors">
-        <div className="max-w-7xl mx-auto grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+      <section className="bg-slate-100/70 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800/80 px-6 py-4 transition-colors">
+        <div className="max-w-[1440px] mx-auto grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3.5">
           
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-blue-500/10 text-blue-500 flex items-center justify-center shrink-0">
-              <Bed className="w-4 h-4" />
+          {/* 1. Incoming SOS */}
+          <button
+            type="button"
+            onClick={() => setActiveDashboardTab('DISPATCHES')}
+            className="text-left bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-3.5 flex items-center gap-3 shadow-xs hover:border-rose-300 dark:hover:border-rose-800 hover:shadow-md transition-all cursor-pointer"
+          >
+            <div className="w-10 h-10 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5 animate-pulse" />
             </div>
             <div>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">Total Beds</span>
-              <span className="text-lg font-black text-slate-800 dark:text-slate-100">{bedStats.total}</span>
+              <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">Incoming SOS</span>
+              <span className="text-xl font-black text-rose-600 dark:text-rose-400 leading-tight">
+                {emergencies.filter((e) => !e.hospitalAcknowledgedAt && e.status !== 'COMPLETED').length}
+              </span>
+            </div>
+          </button>
+
+          {/* 2. Active Ambulance Arrivals */}
+          <button
+            type="button"
+            onClick={() => setActiveDashboardTab('DISPATCHES')}
+            className="text-left bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-3.5 flex items-center gap-3 shadow-xs hover:border-cyan-300 dark:hover:border-cyan-800 hover:shadow-md transition-all cursor-pointer"
+          >
+            <div className="w-10 h-10 rounded-xl bg-cyan-500/10 text-cyan-500 flex items-center justify-center shrink-0">
+              <Truck className="w-5 h-5" />
+            </div>
+            <div>
+              <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">Active Inbound</span>
+              <span className="text-xl font-black text-cyan-600 dark:text-cyan-400 leading-tight">{emergencies.length}</span>
+            </div>
+          </button>
+
+          {/* 3. Acknowledged Emergencies */}
+          <button
+            type="button"
+            onClick={() => setActiveDashboardTab('DISPATCHES')}
+            className="text-left bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-3.5 flex items-center gap-3 shadow-xs hover:border-sky-300 dark:hover:border-sky-800 hover:shadow-md transition-all cursor-pointer"
+          >
+            <div className="w-10 h-10 rounded-xl bg-sky-500/10 text-sky-500 flex items-center justify-center shrink-0">
+              <CheckCircle className="w-5 h-5" />
+            </div>
+            <div>
+              <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">Acknowledged</span>
+              <span className="text-xl font-black text-sky-600 dark:text-sky-400 leading-tight">
+                {emergencies.filter((e) => Boolean(e.hospitalAcknowledgedAt) && e.status !== 'COMPLETED').length}
+              </span>
+            </div>
+          </button>
+
+          {/* 4. Completed Handovers */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-3.5 flex items-center gap-3 shadow-xs">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-500 flex items-center justify-center shrink-0">
+              <CheckSquare className="w-5 h-5" />
+            </div>
+            <div>
+              <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">Handovers Done</span>
+              <span className="text-xl font-black text-emerald-600 dark:text-emerald-400 leading-tight">{completedHandovers.length}</span>
             </div>
           </div>
 
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-emerald-500/10 text-emerald-500 flex items-center justify-center shrink-0">
-              <CheckCircle className="w-4 h-4" />
+          {/* 5. Appointments */}
+          <button
+            type="button"
+            onClick={() => setActiveDashboardTab('BOOKINGS')}
+            className="text-left bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-3.5 flex items-center gap-3 shadow-xs hover:border-purple-300 dark:hover:border-purple-800 hover:shadow-md transition-all cursor-pointer"
+          >
+            <div className="w-10 h-10 rounded-xl bg-purple-500/10 text-purple-500 flex items-center justify-center shrink-0">
+              <Calendar className="w-5 h-5" />
             </div>
             <div>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">Available</span>
-              <span className="text-lg font-black text-emerald-600 dark:text-emerald-400">{bedStats.available}</span>
+              <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">Appointments</span>
+              <span className="text-xl font-black text-purple-600 dark:text-purple-400 leading-tight">{bookingsList.length}</span>
             </div>
-          </div>
+          </button>
 
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-center shrink-0">
-              <User className="w-4 h-4" />
+          {/* 6. Real Beds Available */}
+          <button
+            type="button"
+            onClick={() => setActiveDashboardTab('BEDS')}
+            className="text-left bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-3.5 flex items-center gap-3 shadow-xs hover:border-blue-300 dark:hover:border-blue-800 hover:shadow-md transition-all cursor-pointer"
+          >
+            <div className="w-10 h-10 rounded-xl bg-blue-500/10 text-blue-500 flex items-center justify-center shrink-0">
+              <Bed className="w-5 h-5" />
             </div>
             <div>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">Occupied</span>
-              <span className="text-lg font-black text-rose-600 dark:text-rose-400">{bedStats.occupied}</span>
+              <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">Beds Available</span>
+              <span className="text-xl font-black text-slate-800 dark:text-slate-100 font-mono leading-tight">
+                {bedStats.available}<span className="text-xs text-slate-400 font-normal">/{bedStats.total}</span>
+              </span>
             </div>
-          </div>
+          </button>
 
+          {/* 7. Hospital Profile Status */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-amber-500/10 text-amber-500 flex items-center justify-center shrink-0">
-              <Droplets className="w-4 h-4" />
+            <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+              (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'VERIFIED'
+                ? 'bg-emerald-500/10 text-emerald-500'
+                : (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'REJECTED'
+                ? 'bg-rose-500/10 text-rose-500'
+                : 'bg-amber-500/10 text-amber-500'
+            }`}>
+              <ShieldCheck className="w-4 h-4" />
             </div>
-            <div>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">Cleaning Queue</span>
-              <span className="text-lg font-black text-amber-600 dark:text-amber-400">{bedStats.cleaning}</span>
-            </div>
-          </div>
-
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-center shrink-0">
-              <Heart className="w-4 h-4" />
-            </div>
-            <div>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">ICU Vacant</span>
-              <span className="text-lg font-black text-rose-500">{bedStats.icuAvailable}</span>
-            </div>
-          </div>
-
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-red-500/10 text-red-500 flex items-center justify-center shrink-0">
-              <AlertTriangle className="w-4 h-4" />
-            </div>
-            <div>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">ER Bays Free</span>
-              <span className="text-lg font-black text-red-500">{bedStats.erAvailable}</span>
-            </div>
-          </div>
-
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3 flex items-center gap-3">
-            <div className="w-8 h-8 rounded-xl bg-cyan-500/10 text-cyan-500 flex items-center justify-center shrink-0">
-              <Truck className="w-4 h-4" />
-            </div>
-            <div>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">Inbound Rigs</span>
-              <span className="text-lg font-black text-cyan-500">{emergencies.length}</span>
+            <div className="truncate">
+              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">Profile State</span>
+              <span className={`text-xs font-black truncate block uppercase font-mono ${
+                (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'VERIFIED'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'REJECTED'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}>
+                {(hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'VERIFIED'
+                  ? 'VERIFIED'
+                  : (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'REJECTED'
+                  ? 'REJECTED'
+                  : 'PENDING'}
+              </span>
             </div>
           </div>
 
         </div>
       </section>
 
+      {/* Facility Verification Alert Banners */}
+      {(hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'REJECTED' && (
+        <div className="bg-rose-600 text-white px-6 py-2.5 shadow-md flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <AlertOctagon className="w-5 h-5 shrink-0" />
+            <span className="text-xs sm:text-sm font-bold tracking-wide">
+              ⚠️ Institutional Verification Rejected: Your compliance documents were rejected during administrative review. Your facility is excluded from verified public directory listings and inbound emergency routing.
+            </span>
+          </div>
+          <button
+            onClick={() => setActiveDashboardTab('PROFILE_FACILITIES')}
+            className="px-3 py-1 bg-white text-rose-700 rounded-lg text-xs font-black uppercase tracking-wider hover:bg-rose-50 cursor-pointer shadow-sm shrink-0 flex items-center gap-1"
+          >
+            <span>Review Licensure</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {(hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'PENDING_REVIEW' && (
+        <div className="bg-amber-500 text-slate-950 px-6 py-2 shadow-sm flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <Clock className="w-4 h-4 shrink-0" />
+            <span className="text-xs font-bold tracking-wide">
+              ⏳ Verification Under Review: Your institutional registration and GPS coordinates are currently pending super-administrator approval. Public patient discovery and emergency routing will activate once verified.
+            </span>
+          </div>
+          <button
+            onClick={() => setActiveDashboardTab('PROFILE_FACILITIES')}
+            className="px-2.5 py-0.5 bg-slate-900 text-amber-400 rounded-lg text-2xs font-extrabold uppercase tracking-wider hover:bg-slate-800 cursor-pointer shrink-0"
+          >
+            View Profile
+          </button>
+        </div>
+      )}
+
+      {/* Persistent Inbound ER Trauma Alert Banner */}
+      {emergencies.filter((e) => !e.hospitalAcknowledgedAt && e.status !== 'COMPLETED').length > 0 && (
+        <div className="bg-gradient-to-r from-rose-600 via-rose-500 to-amber-600 text-white px-6 py-2.5 shadow-md flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <AlertOctagon className="w-5 h-5 shrink-0 animate-bounce" />
+            <span className="text-xs sm:text-sm font-bold tracking-wide">
+              🚨 ATTENTION ER TEAM: {emergencies.filter((e) => !e.hospitalAcknowledgedAt && e.status !== 'COMPLETED').length} inbound emergency dispatch(es) awaiting hospital acknowledgement!
+            </span>
+          </div>
+          <button
+            onClick={() => setActiveDashboardTab('DISPATCHES')}
+            className="px-3 py-1 bg-white text-rose-700 rounded-lg text-xs font-black uppercase tracking-wider hover:bg-rose-50 cursor-pointer shadow-sm shrink-0 flex items-center gap-1"
+          >
+            <span>Review & Prepare ER</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* -------------------------------------------------------------
           Navigation Tabs Bar
           ------------------------------------------------------------- */}
       <section className="bg-white dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 px-6 transition-colors">
-        <div className="max-w-7xl mx-auto flex gap-2 overflow-x-auto py-2.5">
+        <div className="max-w-[1440px] mx-auto flex flex-wrap items-center gap-2 py-3">
           
           <button
             onClick={() => setActiveDashboardTab('BEDS')}
@@ -949,7 +1326,7 @@ export const HospitalDashboard: React.FC = () => {
             }`}
           >
             <Bed className="w-4 h-4" />
-            <span>Ward & Bed Floor Grid</span>
+            <span>Ward &amp; Bed Floor Grid</span>
             <span className="px-1.5 py-0.2 rounded-md bg-white/20 text-[10px]">{bedStats.total}</span>
           </button>
 
@@ -966,6 +1343,18 @@ export const HospitalDashboard: React.FC = () => {
             {emergencies.length > 0 && (
               <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
             )}
+          </button>
+
+          <button
+            onClick={() => setActiveDashboardTab('PROFILE_FACILITIES')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer shrink-0 ${
+              activeDashboardTab === 'PROFILE_FACILITIES'
+                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/20'
+                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900'
+            }`}
+          >
+            <Building2 className="w-4 h-4" />
+            <span>Hospital Profile &amp; Facilities</span>
           </button>
 
           <button
@@ -1069,7 +1458,7 @@ export const HospitalDashboard: React.FC = () => {
       {/* -------------------------------------------------------------
           Main Content View Area
           ------------------------------------------------------------- */}
-      <main className="max-w-7xl w-full mx-auto p-4 md:p-6 flex-1 flex flex-col gap-6">
+      <main className="max-w-[1440px] w-full mx-auto p-4 md:p-6 flex-1 flex flex-col gap-6">
 
         {/* ============================================================
             TAB: OPERATIONS ANALYTICS & REPORTING (Prompt 27)
@@ -1088,7 +1477,7 @@ export const HospitalDashboard: React.FC = () => {
             <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 rounded-2xl flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4 shadow-sm">
               
               {/* Ward Filter Chips */}
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {[
                   { key: 'ALL', label: 'All Wards' },
                   { key: 'ICU', label: 'ICU' },
@@ -1183,8 +1572,48 @@ export const HospitalDashboard: React.FC = () => {
                 <span className="text-xs text-slate-400 font-semibold">Synchronizing clinical bed matrix...</span>
               </div>
             ) : filteredBeds.length === 0 ? (
-              <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-12 text-center text-slate-500 text-xs">
-                No hospital beds matching this ward or status filter.
+              <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-10 md:p-14 text-center shadow-xs">
+                <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                  <Bed className="h-7 w-7" />
+                </div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  {bedStats.total === 0 ? 'No Clinical Beds Configured Yet' : 'No Beds Matching This Filter'}
+                </h3>
+                <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                  {bedStats.total === 0
+                    ? 'Add ICU, ER Resuscitation, Trauma, or General Ward beds to track live availability and coordinate incoming ambulance handovers.'
+                    : 'No beds matched the selected ward or status filter. Reset filters or add a new bed to this ward.'}
+                </p>
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddBedModal(true)}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white shadow-md shadow-emerald-600/20 hover:bg-emerald-500 transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-4 w-4" />
+                    <span>Add Clinical Bed</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCapacityTotalBeds(bedStats.total);
+                      setCapacityAvailBeds(bedStats.available);
+                      setShowCapacityModal(true);
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-4 py-2.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    <Sliders className="h-4 w-4 text-blue-500" />
+                    <span>Configure Capacity Quotas</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveDashboardTab('DISPATCHES')}
+                    className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2.5 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                  >
+                    <Activity className="h-4 w-4 text-rose-500" />
+                    <span>Open Inbound ER Command</span>
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
@@ -1400,6 +1829,406 @@ export const HospitalDashboard: React.FC = () => {
         )}
 
         {/* ============================================================
+            TAB: HOSPITAL PROFILE & FACILITIES MANAGEMENT (Phase 4)
+            ============================================================ */}
+        {activeDashboardTab === 'PROFILE_FACILITIES' && (
+          <div className="space-y-6 animate-fadeIn">
+            <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-sm">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-6 border-b border-slate-200 dark:border-slate-800">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 flex items-center justify-center text-[#008F83] dark:text-teal-400 shrink-0">
+                    <Building2 className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-black text-slate-900 dark:text-white">
+                      Hospital Profile &amp; Clinical Facilities
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      Manage institutional credentials, 24x7 emergency desk, operating hours, and verified clinical units
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span className={`px-3 py-1 text-xs font-bold rounded-xl border uppercase font-mono ${
+                    (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'VERIFIED'
+                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                      : (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'REJECTED'
+                      ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30'
+                      : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
+                  }`}>
+                    {(hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'VERIFIED'
+                      ? '✓ Verified Facility'
+                      : (hospitalProfile?.verificationState || user?.hospital?.verificationState) === 'REJECTED'
+                      ? '❌ Verification Rejected'
+                      : '⏳ Verification Pending'}
+                  </span>
+                </div>
+              </div>
+
+              {profileMsg && (
+                <div className="mt-4 p-4 rounded-2xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-200 text-xs font-semibold flex items-center gap-2">
+                  <CheckCircle className="w-4 h-4 text-[#008F83]" />
+                  <span>{profileMsg}</span>
+                </div>
+              )}
+
+              {loadingProfile ? (
+                <div className="py-16 text-center text-xs text-slate-400">
+                  <RefreshCw className="w-6 h-6 mx-auto animate-spin mb-2 text-teal-600" />
+                  Loading institutional facility profile...
+                </div>
+              ) : (
+                <form onSubmit={handleSaveProfile} className="mt-6 space-y-6">
+                  {/* Grid 1: Facility Identity */}
+                  <div className="space-y-4">
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400 font-mono block">
+                      1. Facility Identity &amp; Regulatory Licensure
+                    </span>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Hospital Name *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={profName}
+                          onChange={(e) => setProfName(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Facility Type
+                        </label>
+                        <select
+                          value={profFacilityType}
+                          onChange={(e) => setProfFacilityType(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        >
+                          <option value="Multi-Specialty Hospital">Multi-Specialty Hospital</option>
+                          <option value="Trauma & Emergency Center">Trauma & Emergency Center</option>
+                          <option value="Super-Specialty Hospital">Super-Specialty Hospital</option>
+                          <option value="Medical College Hospital">Medical College Hospital</option>
+                          <option value="District General Hospital">District General Hospital</option>
+                          <option value="Acute Care Clinic">Acute Care Clinic</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Clinical Establishment Registration #
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g. MH-NGP-CEA-2024-0819"
+                          value={profRegistrationNumber}
+                          onChange={(e) => setProfRegistrationNumber(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Grid 2: Contact Numbers & Communication */}
+                  <div className="space-y-4 pt-4 border-t border-slate-100 dark:border-slate-900">
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400 font-mono block">
+                      2. Emergency Desk &amp; Communication Channels
+                    </span>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          24x7 Emergency Desk Hotline *
+                        </label>
+                        <input
+                          type="tel"
+                          required
+                          value={profEmergencyDeskPhone}
+                          onChange={(e) => setProfEmergencyDeskPhone(e.target.value)}
+                          placeholder="+91 712 242 8800"
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono font-semibold text-rose-600 dark:text-rose-400 focus:outline-none focus:border-rose-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          General Reception Phone
+                        </label>
+                        <input
+                          type="tel"
+                          value={profContactNumber}
+                          onChange={(e) => setProfContactNumber(e.target.value)}
+                          placeholder="+91 712 242 8801"
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Official Website URL
+                        </label>
+                        <input
+                          type="url"
+                          placeholder="https://www.hospital.org"
+                          value={profWebsite}
+                          onChange={(e) => setProfWebsite(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Grid 3: Location & Geofence Coordinates */}
+                  <div className="space-y-4 pt-4 border-t border-slate-100 dark:border-slate-900">
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400 font-mono block">
+                      3. Physical Address &amp; Verified GPS Geofence
+                    </span>
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                      <div className="md:col-span-2">
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Full Physical Address *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={profAddress}
+                          onChange={(e) => setProfAddress(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Locality / Ward
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Ramdaspeth / Mankapur"
+                          value={profLocality}
+                          onChange={(e) => setProfLocality(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          City / District
+                        </label>
+                        <input
+                          type="text"
+                          value={profCity}
+                          onChange={(e) => setProfCity(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          GPS Latitude *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={profLat}
+                          onChange={(e) => setProfLat(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          GPS Longitude *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={profLng}
+                          onChange={(e) => setProfLng(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div className="md:col-span-2 flex items-center gap-2 pt-4">
+                        <span className="text-2xs text-slate-400 flex items-center gap-1 font-mono">
+                          <MapPin className="w-3.5 h-3.5 text-emerald-500" />
+                          Geofence Locked: Nagpur District Healthcare Grid
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Grid 4: Operating Hours */}
+                  <div className="space-y-4 pt-4 border-t border-slate-100 dark:border-slate-900">
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400 font-mono block">
+                      4. Operating Hours &amp; Clinical Availability
+                    </span>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Emergency Department Hours
+                        </label>
+                        <input
+                          type="text"
+                          value={profOperatingEmergency}
+                          onChange={(e) => setProfOperatingEmergency(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          OPD Timings
+                        </label>
+                        <input
+                          type="text"
+                          value={profOperatingOpd}
+                          onChange={(e) => setProfOperatingOpd(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-2xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                          Trauma Resuscitation Desk
+                        </label>
+                        <input
+                          type="text"
+                          value={profOperatingTrauma}
+                          onChange={(e) => setProfOperatingTrauma(e.target.value)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Grid 5: Clinical Specialties */}
+                  <div className="space-y-4 pt-4 border-t border-slate-100 dark:border-slate-900">
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400 font-mono block">
+                      5. Verified Clinical Specialties
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      {profSpecialties.map((spec) => (
+                        <span
+                          key={spec}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 text-teal-800 dark:text-teal-200 text-xs font-semibold"
+                        >
+                          <span>{spec}</span>
+                          <button
+                            type="button"
+                            onClick={() => setProfSpecialties(profSpecialties.filter((s) => s !== spec))}
+                            className="text-teal-500 hover:text-rose-500 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <div className="flex gap-2 max-w-md">
+                      <input
+                        type="text"
+                        placeholder="Add clinical specialty (e.g. Cath Lab, Stroke ICU)"
+                        value={newSpecialtyInput}
+                        onChange={(e) => setNewSpecialtyInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            if (newSpecialtyInput.trim() && !profSpecialties.includes(newSpecialtyInput.trim())) {
+                              setProfSpecialties([...profSpecialties, newSpecialtyInput.trim()]);
+                              setNewSpecialtyInput('');
+                            }
+                          }
+                        }}
+                        className="flex-1 px-3.5 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (newSpecialtyInput.trim() && !profSpecialties.includes(newSpecialtyInput.trim())) {
+                            setProfSpecialties([...profSpecialties, newSpecialtyInput.trim()]);
+                            setNewSpecialtyInput('');
+                          }
+                        }}
+                        className="px-3 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold hover:bg-slate-200 cursor-pointer"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Grid 6: Supported Facility Assets */}
+                  <div className="space-y-4 pt-4 border-t border-slate-100 dark:border-slate-900">
+                    <span className="text-xs font-black uppercase tracking-wider text-slate-400 font-mono block">
+                      6. Supported Medical Facilities &amp; Equipment
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      {profSupportedFacilities.map((fac) => (
+                        <span
+                          key={fac}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold"
+                        >
+                          <span>{fac}</span>
+                          <button
+                            type="button"
+                            onClick={() => setProfSupportedFacilities(profSupportedFacilities.filter((f) => f !== fac))}
+                            className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <div className="flex gap-2 max-w-md">
+                      <input
+                        type="text"
+                        placeholder="Add equipment / asset (e.g. 128-Slice CT, Blood Bank)"
+                        value={newFacilityInput}
+                        onChange={(e) => setNewFacilityInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            if (newFacilityInput.trim() && !profSupportedFacilities.includes(newFacilityInput.trim())) {
+                              setProfSupportedFacilities([...profSupportedFacilities, newFacilityInput.trim()]);
+                              setNewFacilityInput('');
+                            }
+                          }
+                        }}
+                        className="flex-1 px-3.5 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (newFacilityInput.trim() && !profSupportedFacilities.includes(newFacilityInput.trim())) {
+                            setProfSupportedFacilities([...profSupportedFacilities, newFacilityInput.trim()]);
+                            setNewFacilityInput('');
+                          }
+                        }}
+                        className="px-3 py-2 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold hover:bg-slate-200 cursor-pointer"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Submit Button */}
+                  <div className="pt-6 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={savingProfile}
+                      className="px-6 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-black shadow-lg shadow-emerald-600/20 transition-all flex items-center gap-2 cursor-pointer"
+                    >
+                      <Save className="w-4 h-4" />
+                      <span>{savingProfile ? 'Saving Institutional Profile...' : 'Save Hospital Profile Changes'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ============================================================
             TAB 2: INBOUND ER COMMAND & BAY ASSIGNMENT
             ============================================================ */}
         {activeDashboardTab === 'DISPATCHES' && (
@@ -1407,143 +2236,333 @@ export const HospitalDashboard: React.FC = () => {
             
             {/* Left Column: Inbound Dispatches List */}
             <div className="lg:col-span-5 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-black uppercase tracking-wider text-slate-800 dark:text-slate-100">
-                    Live Inbound ER Dispatches
+                    {dispatchesViewMode === 'ACTIVE_RIGS' ? 'Live Inbound ER Dispatches' : 'Emergency Handover History'}
                   </h3>
-                  <span className="text-[11px] text-slate-400">Ambulances routing to this hospital</span>
+                  <span className="text-[11px] text-slate-400">
+                    {dispatchesViewMode === 'ACTIVE_RIGS'
+                      ? 'Ambulances routing to this hospital'
+                      : 'Verified past emergency transits & clinical handovers'}
+                  </span>
                 </div>
-                <span className="px-2.5 py-1 rounded-full bg-rose-500/10 text-rose-500 text-xs font-black">
-                  {emergencies.length} Active Rigs
-                </span>
+                <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-xl shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setDispatchesViewMode('ACTIVE_RIGS')}
+                    className={`px-2.5 py-1 text-2xs font-bold rounded-lg transition-all cursor-pointer ${
+                      dispatchesViewMode === 'ACTIVE_RIGS'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Active ({emergencies.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDispatchesViewMode('PAST_HANDOVERS')}
+                    className={`px-2.5 py-1 text-2xs font-bold rounded-lg transition-all cursor-pointer ${
+                      dispatchesViewMode === 'PAST_HANDOVERS'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    History ({completedHandovers.length})
+                  </button>
+                </div>
               </div>
 
-              {emergencies.length === 0 ? (
-                <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-10 text-center text-slate-400 text-xs">
-                  <ShieldCheck className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700 mb-2" />
-                  No inbound ambulances currently routing to this ER board.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {emergencies.map((emg) => {
-                    const isSelected = selectedEmergency?.id === emg.id;
-                    return (
+              {dispatchesViewMode === 'PAST_HANDOVERS' ? (
+                completedHandovers.length === 0 ? (
+                  <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-10 text-center text-slate-400 text-xs">
+                    <History className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700 mb-2" />
+                    No historical emergency transits on record.
+                  </div>
+                ) : (
+                  <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
+                    {completedHandovers.map((emg) => (
                       <div
                         key={emg.id}
                         onClick={() => setSelectedEmergency(emg)}
                         className={`p-4 rounded-2xl border transition-all cursor-pointer ${
-                          isSelected
-                            ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-500 shadow-md'
-                            : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                          selectedEmergency?.id === emg.id
+                            ? 'bg-slate-100 dark:bg-slate-900 border-slate-400'
+                            : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800'
                         }`}
                       >
-                        <div className="flex items-center justify-between mb-2">
-                          <span className="text-xs font-black text-slate-900 dark:text-white uppercase font-mono">
-                            {emg.tripType === 'SOS' ? '🚨 Red SOS Trauma' : '🚑 Urgent Transport'}
+                        <div className="flex items-center justify-between mb-1.5">
+                          <span className="text-xs font-black text-slate-900 dark:text-white font-mono">
+                            SOS #{emg.id.slice(0, 8)}
                           </span>
-                          <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white font-mono text-[10px] font-bold">
-                            ETA: {emg.etaMinutes || 4} mins
-                          </span>
-                        </div>
-
-                        <div className="space-y-1">
-                          <span className="text-sm font-bold text-slate-800 dark:text-slate-100 block">
-                            Patient: {emg.patient?.name || 'Anonymous Emergency'}
-                          </span>
-                          <span className="text-2xs text-slate-400 block font-mono">
-                            Driver: {emg.driver?.name || 'Medic En-Route'} ({emg.driver?.ambulance?.vehicleNumber || 'AMB-Active'})
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold font-mono bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                            {emg.hospitalHandoverStatus || emg.status}
                           </span>
                         </div>
-
-                        {/* Assigned Bay Banner */}
-                        <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-900 flex items-center justify-between">
-                          <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                            <Bed className="w-3.5 h-3.5" />
-                            <span>{emg.assignedBay || 'ER Bay: Unassigned'}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setAssigningBayModal(emg);
-                            }}
-                            className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-2xs font-extrabold rounded-lg transition-colors cursor-pointer"
-                          >
-                            Assign Bay →
-                          </button>
+                        <div className="text-xs text-slate-600 dark:text-slate-300 space-y-0.5">
+                          <p><strong className="text-slate-800 dark:text-slate-100">Patient:</strong> {emg.patient?.name || 'Emergency Patient'}</p>
+                          <p><strong className="text-slate-800 dark:text-slate-100">Ambulance:</strong> {emg.ambulance?.plateNumber || emg.ambulance?.vehicleNumber || 'Medic Rig'}</p>
+                          <p className="text-[11px] text-slate-400 font-mono">
+                            Completed: {new Date(emg.completedAt || emg.updatedAt || emg.createdAt).toLocaleString()}
+                          </p>
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
+                )
+              ) : (
+                emergencies.length === 0 ? (
+                  <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-10 text-center text-slate-400 text-xs">
+                    <ShieldCheck className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-700 mb-2" />
+                    No inbound ambulances currently routing to this ER board.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {emergencies.map((emg) => {
+                      const isSelected = selectedEmergency?.id === emg.id;
+                      return (
+                        <div
+                          key={emg.id}
+                          onClick={() => setSelectedEmergency(emg)}
+                          className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+                            isSelected
+                              ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-500 shadow-md'
+                              : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between mb-2">
+                            <span className="text-xs font-black text-slate-900 dark:text-white uppercase font-mono">
+                              {emg.tripType === 'SOS' ? `🚨 SOS (${emg.category || 'GENERAL'})` : '🚑 Urgent Transport'}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-bold ${
+                              emg.status === 'COMPLETED'
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-rose-500 text-white'
+                            }`}>
+                              {emg.status}
+                            </span>
+                          </div>
+
+                          <div className="space-y-1">
+                            <span className="text-sm font-bold text-slate-800 dark:text-slate-100 block">
+                              Patient: {emg.patient?.name || 'Patient'}
+                            </span>
+                            <span className="text-2xs text-slate-400 block font-mono">
+                              Driver: {emg.driver?.name || 'Awaiting Driver'} ({emg.ambulance?.vehicleNumber || emg.driver?.ambulance?.vehicleNumber || 'Pending Unit'})
+                            </span>
+                            <div className="flex items-center gap-2 pt-1">
+                              {emg.hospitalAcknowledgedAt ? (
+                                <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                                  ✓ ER Acknowledged
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                                  Pending ER Ack
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Assigned Bay Banner */}
+                          <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-900 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400 truncate">
+                              <Bed className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">{emg.assignedBay || 'ER Bay: Unassigned'}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {!emg.hospitalAcknowledgedAt && emg.status !== 'COMPLETED' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={acknowledgingId === emg.id}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleAcknowledgeEmergency(emg.id);
+                                    }}
+                                    className="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 text-white text-2xs font-extrabold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                  >
+                                    {acknowledgingId === emg.id ? 'Acking...' : 'Acknowledge'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRejectEmergencyTarget(emg);
+                                      setShowRejectModal(true);
+                                    }}
+                                    className="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white text-2xs font-extrabold rounded-lg transition-colors cursor-pointer"
+                                  >
+                                    Divert / Reject
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setAssigningBayModal(emg);
+                                }}
+                                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-2xs font-extrabold rounded-lg transition-colors cursor-pointer"
+                              >
+                                Assign Bay →
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
               )}
             </div>
 
             {/* Right Column: Live Map & Selected Patient Vitals */}
             <div className="lg:col-span-7 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 flex flex-col gap-4 shadow-sm">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h4 className="text-xs font-black text-slate-800 dark:text-slate-200 uppercase tracking-wider font-mono">
-                    Inbound GPS Telemetry & OSRM Corridors
+                    Inbound GPS Telemetry & ER Handover
                   </h4>
-                  <span className="text-3xs text-slate-400">Real-time coordinates synced via websockets</span>
+                  <span className="text-3xs text-slate-400">
+                    Real-time coordinates synced via websockets • {hospitalNotifications.filter((n) => n.status === 'UNACKNOWLEDGED').length} unacknowledged alerts
+                  </span>
                 </div>
                 {selectedEmergency && (
-                  <button
-                    onClick={() => setAssigningBayModal(selectedEmergency)}
-                    className="px-3 py-1.5 bg-emerald-600 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-md shadow-emerald-600/20 cursor-pointer"
-                  >
-                    <Bed className="w-3.5 h-3.5" />
-                    <span>Allocate Bay ({selectedEmergency.assignedBay || 'Unassigned'})</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!selectedEmergency.hospitalAcknowledgedAt && selectedEmergency.status !== 'COMPLETED' && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={acknowledgingId === selectedEmergency.id}
+                          onClick={() => handleAcknowledgeEmergency(selectedEmergency.id)}
+                          className="px-3 py-1.5 bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
+                        >
+                          {acknowledgingId === selectedEmergency.id ? 'Acknowledging...' : 'Acknowledge Receipt'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRejectEmergencyTarget(selectedEmergency);
+                            setShowRejectModal(true);
+                          }}
+                          className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold rounded-xl cursor-pointer"
+                        >
+                          Divert / Reject
+                        </button>
+                      </>
+                    )}
+                    {selectedEmergency.status !== 'COMPLETED' && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={handoverLoadingId === selectedEmergency.id}
+                          onClick={() => handleHandoverEmergency(selectedEmergency.id, 'ARRIVED_AT_ER')}
+                          className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
+                        >
+                          Mark Arrived at ER
+                        </button>
+                        <button
+                          type="button"
+                          disabled={handoverLoadingId === selectedEmergency.id}
+                          onClick={() => handleHandoverEmergency(selectedEmergency.id, 'HANDOVER_COMPLETE')}
+                          className="px-3 py-1.5 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-bold rounded-xl cursor-pointer disabled:opacity-50"
+                        >
+                          Complete Handover
+                        </button>
+                      </>
+                    )}
+                    <button
+                      onClick={() => setAssigningBayModal(selectedEmergency)}
+                      className="px-3 py-1.5 bg-emerald-600 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 shadow-md shadow-emerald-600/20 cursor-pointer"
+                    >
+                      <Bed className="w-3.5 h-3.5" />
+                      <span>Allocate Bay ({selectedEmergency.assignedBay || 'Unassigned'})</span>
+                    </button>
+                  </div>
                 )}
               </div>
 
               {/* Map View */}
               <div className="h-[360px] w-full rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 relative">
+                {(!isValidCoordinate(user?.hospital?.lat, user?.hospital?.lng)) && (
+                  <div className="absolute top-2 left-2 right-2 z-10 bg-amber-500/90 text-slate-950 font-bold px-3 py-1.5 rounded-xl text-xs shadow-md backdrop-blur-sm flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>Hospital coordinates pending verification in directory profile.</span>
+                  </div>
+                )}
                 <LeafletMap
-                  hospitalLoc={[user?.hospital?.lat || 21.1458, user?.hospital?.lng || 79.0882]}
+                  hospitalLoc={
+                    isValidCoordinate(user?.hospital?.lat, user?.hospital?.lng)
+                      ? [user!.hospital!.lat, user!.hospital!.lng]
+                      : null
+                  }
                   driverLoc={
-                    selectedEmergency?.driver?.ambulance
+                    selectedEmergency?.ambulance?.currentLat !== undefined &&
+                    selectedEmergency?.ambulance?.currentLng !== undefined &&
+                    isValidCoordinate(selectedEmergency.ambulance.currentLat, selectedEmergency.ambulance.currentLng)
+                      ? [selectedEmergency.ambulance.currentLat, selectedEmergency.ambulance.currentLng]
+                      : selectedEmergency?.driver?.ambulance?.currentLat !== undefined &&
+                        selectedEmergency?.driver?.ambulance?.currentLng !== undefined &&
+                        isValidCoordinate(selectedEmergency.driver.ambulance.currentLat, selectedEmergency.driver.ambulance.currentLng)
                       ? [selectedEmergency.driver.ambulance.currentLat, selectedEmergency.driver.ambulance.currentLng]
-                      : undefined
+                      : null
                   }
                   patientLoc={
-                    selectedEmergency
+                    selectedEmergency && isValidCoordinate(selectedEmergency.pickupLat, selectedEmergency.pickupLng)
                       ? [selectedEmergency.pickupLat, selectedEmergency.pickupLng]
-                      : undefined
+                      : null
                   }
+                  status={selectedEmergency?.status}
                 />
               </div>
 
               {/* Patient Vitals & Medical Profile Card */}
               {selectedEmergency && (
-                <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                  <div>
-                    <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block">Blood Type</span>
-                    <span className="font-extrabold text-rose-500 text-sm">
-                      {selectedEmergency.patient?.patientProfile?.bloodGroup || 'O+'}
-                    </span>
+                <div className="space-y-3">
+                  <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block">Blood Type</span>
+                      <span className="font-extrabold text-rose-500 text-sm">
+                        {selectedEmergency.patient?.patientProfile?.bloodGroup || 'Not recorded'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block">Known Allergies</span>
+                      <span className="font-bold text-slate-700 dark:text-slate-300 truncate block">
+                        {selectedEmergency.patient?.patientProfile?.allergies || 'Not disclosed'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block">Contact Phone</span>
+                      <span className="font-bold text-slate-700 dark:text-slate-300 truncate block">
+                        {selectedEmergency.patient?.phone || 'Not provided'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block">Designated Bay</span>
+                      <span className="font-extrabold text-emerald-500 truncate block">
+                        {selectedEmergency.assignedBay || 'Pending Staff Allocation'}
+                      </span>
+                    </div>
                   </div>
-                  <div>
-                    <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block">Known Allergies</span>
-                    <span className="font-bold text-slate-700 dark:text-slate-300 truncate block">
-                      {selectedEmergency.patient?.patientProfile?.allergies || 'NKDA (None Known)'}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block">Contact Phone</span>
-                    <span className="font-bold text-slate-700 dark:text-slate-300 truncate block">
-                      {selectedEmergency.patient?.phone || '+15550199'}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block">Designated Bay</span>
-                    <span className="font-extrabold text-emerald-500 truncate block">
-                      {selectedEmergency.assignedBay || 'Pending Staff Allocation'}
-                    </span>
-                  </div>
+
+                  {Array.isArray(selectedEmergency.events) && selectedEmergency.events.length > 0 && (
+                    <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+                      <span className="text-[10px] font-bold text-slate-400 uppercase font-mono block mb-2">
+                        Emergency Event Audit Timeline
+                      </span>
+                      <div className="space-y-1.5 max-h-36 overflow-y-auto text-xs">
+                        {selectedEmergency.events.map((ev: any) => (
+                          <div key={ev.id} className="flex items-center justify-between text-slate-700 dark:text-slate-300 font-mono">
+                            <span>{ev.eventType} ({ev.newState || ev.actorRole})</span>
+                            <span className="text-[10px] text-slate-400">
+                              {new Date(ev.timestamp || ev.createdAt).toLocaleTimeString()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -2662,6 +3681,99 @@ export const HospitalDashboard: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================
+          MODAL: REJECT / DIVERT INBOUND EMERGENCY REQUEST
+          ============================================================ */}
+      {showRejectModal && rejectEmergencyTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 max-w-md w-full p-6 rounded-3xl shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-rose-600">
+                <AlertTriangle className="w-5 h-5" />
+                <h4 className="text-sm font-black text-slate-900 dark:text-white">
+                  Divert / Reject Emergency Inflow
+                </h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRejectModal(false);
+                  setRejectEmergencyTarget(null);
+                }}
+                className="text-slate-400 hover:text-slate-200 text-sm cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Diverting this ambulance request will immediately alert the paramedic driver, update the central dispatch broker, and log an auditable rejection event.
+            </p>
+
+            <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 p-3 rounded-2xl text-xs space-y-1 text-rose-800 dark:text-rose-200">
+              <div className="font-bold">Request: {rejectEmergencyTarget.id.slice(0, 8)}...</div>
+              <div>Patient: <span className="font-semibold">{rejectEmergencyTarget.patient?.name || 'Emergency Patient'}</span></div>
+              <div>Ambulance: <span className="font-mono">{rejectEmergencyTarget.ambulance?.vehicleNumber || rejectEmergencyTarget.driver?.ambulance?.vehicleNumber || 'Assigned Rig'}</span></div>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">
+                  Clinical / Operational Reason
+                </label>
+                <select
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                >
+                  <option value="ICU / Critical Care at Full Capacity">ICU / Critical Care at Full Capacity</option>
+                  <option value="Emergency Department / Resuscitation Saturated">Emergency Department / Resuscitation Saturated</option>
+                  <option value="Specialist / Trauma Surgeon Unavailable">Specialist / Trauma Surgeon Unavailable</option>
+                  <option value="Cath Lab / Operation Theater Inactive">Cath Lab / Operation Theater Inactive</option>
+                  <option value="Facility Code Black / Disaster Protocol Active">Facility Code Black / Disaster Protocol Active</option>
+                  <option value="Patient Condition Requires Advanced Level 1 Trauma Center">Patient Condition Requires Advanced Level 1 Trauma Center</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">
+                  Paramedic Handover & Routing Notes (Optional)
+                </label>
+                <textarea
+                  rows={3}
+                  value={rejectNotes}
+                  onChange={(e) => setRejectNotes(e.target.value)}
+                  placeholder="e.g. Divert to GMC Nagpur or Kingsway Hospital — our ventilators are 100% occupied."
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none resize-none"
+                />
+              </div>
+            </div>
+
+            <div className="pt-2 flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRejectModal(false);
+                  setRejectEmergencyTarget(null);
+                }}
+                disabled={rejectLoading}
+                className="flex-1 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold cursor-pointer hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={rejectLoading}
+                onClick={handleRejectEmergency}
+                className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {rejectLoading ? 'Broadcasting Diversion...' : 'Confirm Diversion / Reject'}
+              </button>
+            </div>
           </div>
         </div>
       )}

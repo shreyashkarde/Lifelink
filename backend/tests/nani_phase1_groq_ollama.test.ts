@@ -432,3 +432,140 @@ test('11.3. /message enforces 1500 character limit', async () => {
   const data = (await res.json()) as any;
   assert.equal(data.code, 'MESSAGE_TOO_LONG');
 });
+
+// =============================================================================
+// SCENARIO 12: TOOL FALLBACK SAFETY, QUICK CHIPS & STATUS HONESTY REGRESSIONS
+// =============================================================================
+
+test('12.1. Failed tool execution after empty model text returns helpful non-empty fallback reply', async () => {
+  const mockGroq = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        id: 'chatcmpl-tool-fail-test',
+        model: 'openai/gpt-oss-20b',
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'call_missing_hosp',
+                  type: 'function',
+                  function: {
+                    name: 'get_hospital_contact',
+                    arguments: JSON.stringify({ hospitalNameOrId: 'NonExistentFacility9999XYZ' }),
+                  },
+                },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+      })
+    );
+  });
+
+  await new Promise<void>((resolve) => mockGroq.listen(0, '127.0.0.1', () => resolve()));
+  const mockPort = (mockGroq.address() as any).port;
+
+  const originalProvider = process.env.NANI_PROVIDER;
+  const originalGroqBase = process.env.GROQ_BASE_URL;
+  const originalGroqKey = process.env.GROQ_API_KEY;
+
+  try {
+    process.env.NANI_PROVIDER = 'groq';
+    process.env.GROQ_BASE_URL = `http://127.0.0.1:${mockPort}`;
+    process.env.GROQ_API_KEY = 'gsk_mock_tool_test';
+
+    const res = await fetch(`${baseUrl}/api/v1/chatbot/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: 'Contact number for NonExistentFacility9999XYZ hospital',
+        language: 'English',
+        allowExternalAi: true,
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as any;
+    assert.equal(data.toolExecution?.success, false);
+    assert.ok(typeof data.reply === 'string' && data.reply.trim().length > 20, 'Reply must never be blank when a tool fails');
+    assert.ok(data.reply.includes('NonExistentFacility9999XYZ') || data.reply.includes('112'));
+  } finally {
+    mockGroq.close();
+    process.env.NANI_PROVIDER = originalProvider;
+    process.env.GROQ_BASE_URL = originalGroqBase;
+    process.env.GROQ_API_KEY = originalGroqKey;
+  }
+});
+
+test('12.2. Nani quick chips (hospitals & ambulance status) and filtered directory tools work offline without errors', async () => {
+  const hospToolRes = await executeNaniTool('search_hospitals', {
+    search: 'GMCH',
+    emergencyOnly: true,
+  });
+  assert.equal(hospToolRes.success, true);
+
+  const ambToolRes = await executeNaniTool('search_ambulance_providers', {
+    search: '108',
+  });
+  assert.equal(ambToolRes.success, true);
+
+  // Offline quick chip 1: Nagpur ke top hospitals dikhao -> executes search_hospitals
+  const chip1Res = await fetch(`${baseUrl}/api/v1/chatbot/message`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message: 'Nagpur ke top hospitals dikhao',
+      language: 'English',
+      allowExternalAi: false,
+    }),
+  });
+  assert.equal(chip1Res.status, 200);
+  const chip1Data = (await chip1Res.json()) as any;
+  assert.equal(chip1Data.toolExecution?.tool, 'search_hospitals');
+  assert.equal(chip1Data.toolExecution?.success, true);
+  assert.ok(chip1Data.reply.includes('hospital'));
+
+  // Offline quick chip 2: Check my ambulance dispatch status -> executes get_confirmed_dispatch_status
+  const chip2Res = await fetch(`${baseUrl}/api/v1/chatbot/message`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message: 'Check my ambulance dispatch status',
+      language: 'English',
+      allowExternalAi: false,
+    }),
+  });
+  assert.equal(chip2Res.status, 200);
+  const chip2Data = (await chip2Res.json()) as any;
+  assert.equal(chip2Data.toolExecution?.tool, 'get_confirmed_dispatch_status');
+  assert.ok(chip2Data.reply.length > 20);
+});
+
+test('12.3. /status reports offline local Ollama honestly while keeping deterministic fallback ready', async () => {
+  const originalProvider = process.env.NANI_PROVIDER;
+  const originalOllamaUrl = process.env.OLLAMA_BASE_URL;
+
+  try {
+    process.env.NANI_PROVIDER = 'auto';
+    process.env.OLLAMA_BASE_URL = 'http://127.0.0.1:59998';
+
+    const res = await fetch(`${baseUrl}/api/v1/chatbot/status`);
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as any;
+    assert.equal(data.status, 'success');
+    assert.equal(data.data.ollamaAvailable, false);
+    assert.equal(data.data.localFallbackAvailable, true);
+    assert.equal(data.data.zeroCost, true);
+    assert.equal(data.data.available, false);
+    assert.ok(data.data.error && data.data.error.includes('Deterministic safety baseline'));
+  } finally {
+    process.env.NANI_PROVIDER = originalProvider;
+    process.env.OLLAMA_BASE_URL = originalOllamaUrl;
+  }
+});

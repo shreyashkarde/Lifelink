@@ -1,8 +1,10 @@
 import { Router } from 'express';
-import { Role, TripLifecycleStatus, AmbulanceType } from '@prisma/client';
+import { Role, RequestStatus, TripLifecycleStatus, AmbulanceType } from '@prisma/client';
 import { authenticate, AuthRequest, authorize } from '../middleware/auth';
 import prisma from '../db';
+import { getIO, emitEmergencyEvent } from '../socket';
 import { metrics } from '../utils/metrics';
+import { isLocalDevDemoDriverAccount } from '../services/dispatchEngine';
 
 const router = Router();
 
@@ -187,13 +189,27 @@ router.get(['/', '/fleet', '/inventory'], authenticate, async (req: AuthRequest,
           return null;
         }
 
-        // Location freshness
+        // Location freshness & Live GPS distinction
         const lastPing = amb.lastUpdated
           ? new Date(amb.lastUpdated).getTime()
-          : (amb.updatedAt ? new Date(amb.updatedAt).getTime() : now);
-        const freshnessSeconds = Math.max(0, Math.floor((now - lastPing) / 1000));
+          : (amb.updatedAt ? new Date(amb.updatedAt).getTime() : 0);
+        const freshnessSeconds = lastPing === 0 ? 999999 : Math.max(0, Math.floor((now - lastPing) / 1000));
         const isLocationStale = freshnessSeconds > 1800; // > 30 minutes is considered stale
         metrics.recordGpsUpdate(freshnessSeconds, isLocationStale);
+
+        const hasLiveDriverSession = Boolean(amb.driverId && amb.driver?.isActive && !amb.driver?.isSuspended);
+        const hasValidCoords =
+          typeof amb.currentLat === 'number' &&
+          typeof amb.currentLng === 'number' &&
+          !isNaN(amb.currentLat) &&
+          !isNaN(amb.currentLng) &&
+          (amb.currentLat !== 0 || amb.currentLng !== 0);
+        const isGpsConnected = Boolean(hasLiveDriverSession && !isLocationStale && hasValidCoords);
+        const gpsStatus = isGpsConnected
+          ? 'LIVE_GPS_CONNECTED'
+          : hasValidCoords && !isLocationStale
+          ? 'BASE_STATION_LOCATION'
+          : 'NO_GPS_FIX';
 
         // Current active trip commitment check
         const activeTrip = await prisma.emergencyTrip.findFirst({
@@ -243,17 +259,40 @@ router.get(['/', '/fleet', '/inventory'], authenticate, async (req: AuthRequest,
           : null;
 
         const capabilities = getEquipmentCapabilities(amb.ambulanceType);
+        const typeStr = String(amb.ambulanceType || '').toUpperCase();
+        const capacityInfo = {
+          stretcherCapacity: 1,
+          attendantSeats: typeStr.includes('ICU') || typeStr.includes('ALS') || typeStr.includes('ADVANCED') ? 2 : 1,
+          oxygenEquipped: !typeStr.includes('PATIENT_TRANSPORT'),
+          aisStandard: typeStr.includes('ICU')
+            ? 'AIS-125 Type D (ICU)'
+            : typeStr.includes('ALS') || typeStr.includes('ADVANCED')
+              ? 'AIS-125 Type D (ALS)'
+              : typeStr.includes('BLS') || typeStr.includes('BASIC')
+                ? 'AIS-125 Type C (BLS)'
+                : 'AIS-125 Type B (Patient Transport)',
+        };
 
         return {
           id: amb.id,
           registrationIdentifier: amb.vehicleNumber,
           vehicleNumber: amb.vehicleNumber,
+          isGpsConnected,
+          gpsStatus,
+          telemetryStatus: {
+            isGpsConnected,
+            gpsStatus,
+            isLocationStale,
+            freshnessSeconds,
+            lastPing: amb.lastUpdated,
+          },
           owningOrganization: owningOrg,
           verificationState: amb.verificationState,
           verificationStatus: amb.verificationStatus,
           serviceCategory: {
             type: amb.ambulanceType,
             equipmentCapabilities: capabilities,
+            capacityInfo,
           },
           ambulanceType: amb.ambulanceType,
           operationalAvailability: {
@@ -271,6 +310,8 @@ router.get(['/', '/fleet', '/inventory'], authenticate, async (req: AuthRequest,
             lastUpdated: amb.lastUpdated,
             freshnessSeconds,
             isLocationStale,
+            isGpsConnected,
+            gpsStatus,
           },
           currentCommitment,
           isDemo: amb.isDemo || false,
@@ -324,13 +365,70 @@ router.put('/availability', authenticate, async (req: AuthRequest, res) => {
     return res.status(403).json({ message: 'Forbidden: Only drivers can toggle availability' });
   }
 
-  const { isAvailable } = req.body;
+  const nextAvailable = !!req.body?.isAvailable;
 
   try {
-    const ambulance = await prisma.ambulance.update({
+    const driverProfile = await prisma.driverProfile.findUnique({
+      where: { userId: req.user.id },
+      include: {
+        hospital: true,
+        operator: true,
+        assignments: {
+          where: { isCurrent: true },
+          include: { ambulance: true },
+        },
+      },
+    });
+
+    let assignedAmb = await prisma.ambulance.findUnique({
       where: { driverId: req.user.id },
+    });
+    if (!assignedAmb && driverProfile?.assignments && driverProfile.assignments.length > 0) {
+      assignedAmb = driverProfile.assignments[0].ambulance || null;
+    }
+
+    if (!assignedAmb) {
+      if (!nextAvailable) {
+        return res.json({ isAvailable: false, ambulance: null });
+      }
+      return res.status(400).json({
+        code: 'NO_VEHICLE_ASSIGNED',
+        message: 'Cannot go On Duty: no ambulance vehicle is currently assigned to your account.',
+        missingRequirements: ['An active ambulance vehicle must be assigned by your hospital or operator administrator.'],
+      });
+    }
+
+    if (nextAvailable && !isLocalDevDemoDriverAccount(req.user.email)) {
+      const missingRequirements: string[] = [];
+      if (!driverProfile || driverProfile.verificationState !== 'VERIFIED') {
+        missingRequirements.push('Driver identity and driving license verification must be approved.');
+      }
+      if (!driverProfile || driverProfile.membershipStatus !== 'APPROVED') {
+        missingRequirements.push('Hospital or private operator membership must be approved.');
+      }
+      if (driverProfile?.licenseExpiry && new Date(driverProfile.licenseExpiry).getTime() <= Date.now()) {
+        missingRequirements.push('Commercial driving license has expired. Upload a renewed license.');
+      }
+      if (assignedAmb.verificationState !== 'VERIFIED' && assignedAmb.verificationStatus !== 'APPROVED') {
+        missingRequirements.push('Assigned ambulance vehicle verification is still pending.');
+      }
+      if (assignedAmb.maintenanceStatus === 'MAINTENANCE') {
+        missingRequirements.push('Assigned ambulance is currently under maintenance.');
+      }
+
+      if (missingRequirements.length > 0) {
+        return res.status(403).json({
+          code: 'DISPATCH_INELIGIBLE',
+          message: missingRequirements[0],
+          missingRequirements,
+        });
+      }
+    }
+
+    const ambulance = await prisma.ambulance.update({
+      where: { id: assignedAmb.id },
       data: {
-        isAvailable: !!isAvailable,
+        isAvailable: nextAvailable,
         lastUpdated: new Date(),
       },
     });
@@ -387,15 +485,86 @@ const updateLocationHandler = async (req: AuthRequest, res: any) => {
       return res.status(404).json({ success: false, error: 'No active ambulance found assigned to this driver' });
     }
 
+    const parsedSpeed =
+      req.body?.speedKmH !== undefined && !isNaN(parseFloat(req.body.speedKmH))
+        ? parseFloat(req.body.speedKmH)
+        : undefined;
     const updated = await prisma.ambulance.update({
       where: { id: driverAmbulance.id },
       data: {
         currentLat: pLat,
         currentLng: pLng,
+        movementStatus: parsedSpeed !== undefined ? (parsedSpeed > 3.0 ? 'MOVING' : 'STOPPED') : 'STOPPED',
+        ...(parsedSpeed !== undefined ? { speedKmH: parsedSpeed } : {}),
         lastUpdated: new Date(),
       },
     });
+    const rawAcc = req.body?.gpsAccuracy !== undefined ? req.body.gpsAccuracy : req.body?.accuracy;
+    const gpsAccuracy = rawAcc !== undefined && rawAcc !== null && !isNaN(parseFloat(rawAcc)) ? parseFloat(rawAcc) : null;
+    await (prisma as any).liveAmbulanceLocation?.create?.({
+      data: {
+        vehicleId: driverAmbulance.id,
+        latitude: pLat,
+        longitude: pLng,
+        gpsAccuracy,
+        recordedAt: new Date(),
+      },
+    }).catch(() => {});
     metrics.recordGpsUpdate(0, false);
+
+    // Bridge permitted GPS update to an active assigned request if present
+    const activeAssignedRequest = await prisma.emergencyRequest.findFirst({
+      where: {
+        driverId: req.user.id,
+        status: {
+          in: [
+            RequestStatus.ACCEPTED,
+            RequestStatus.ARRIVING,
+            RequestStatus.AMBULANCE_ARRIVING,
+            RequestStatus.PATIENT_PICKED_UP,
+            RequestStatus.IN_TRANSIT,
+            RequestStatus.AT_DESTINATION,
+            RequestStatus.AT_HOSPITAL,
+          ],
+        },
+      },
+    });
+    if (activeAssignedRequest) {
+      const locPayload = {
+        driverId: req.user.id,
+        ambulanceId: updated.id,
+        requestId: activeAssignedRequest.id,
+        lat: pLat,
+        lng: pLng,
+        gpsAccuracy,
+        vehicleNumber: updated.vehicleNumber,
+        speedKmH: updated.speedKmH || 0,
+        movementStatus: updated.movementStatus || 'UNKNOWN',
+        isDemo: Boolean(activeAssignedRequest.isDemo),
+        isSimulated: false,
+        timestamp: new Date().toISOString(),
+      };
+      const io = getIO();
+      if (io) {
+        io.to(`patient:${activeAssignedRequest.patientId}`).emit('driver:location_changed', locPayload);
+        io.to(`patient:${activeAssignedRequest.patientId}`).emit('ambulance:location', locPayload);
+        if (activeAssignedRequest.hospitalId) {
+          io.to(`hospital:${activeAssignedRequest.hospitalId}`).emit('driver:location_changed', locPayload);
+        }
+      }
+      emitEmergencyEvent(
+        'driver_location_updated',
+        {
+          patientId: activeAssignedRequest.patientId,
+          driverId: req.user.id,
+          hospitalId: activeAssignedRequest.hospitalId,
+          operatorId: activeAssignedRequest.operatorId,
+          requestId: activeAssignedRequest.id,
+        },
+        locPayload
+      );
+    }
+
     return res.json({ success: true, ambulance: updated });
   } catch (error: any) {
     return res.status(500).json({ success: false, error: error.message || 'Internal server error' });
@@ -421,18 +590,22 @@ router.get('/nearby', authenticate, async (req: AuthRequest, res) => {
     const onlineAmbulances = await prisma.ambulance.findMany({
       where: {
         isAvailable: true,
+        isDemo: false,
         verificationStatus: 'APPROVED',
         maintenanceStatus: 'OPERATIONAL',
       },
       include: {
         driver: {
-          select: { name: true, phone: true, isActive: true, isSuspended: true },
+          select: { name: true, isActive: true, isSuspended: true },
         },
       },
     });
 
     const nearby = onlineAmbulances.filter((amb) => {
       if (amb.driver && (!amb.driver.isActive || amb.driver.isSuspended)) {
+        return false;
+      }
+      if ((amb as any).verificationState && (amb as any).verificationState !== 'VERIFIED') {
         return false;
       }
       const dist = getDistance(pLat, pLng, amb.currentLat, amb.currentLng);
@@ -484,6 +657,12 @@ router.get('/:id', authenticate, async (req: AuthRequest, res) => {
       if (!op || amb.operatorId !== op.id) {
         return res.status(403).json({ message: 'Forbidden: You can only view ambulances belonging to your private operator' });
       }
+    } else if (req.user.role === Role.DRIVER) {
+      if (amb.driverId !== req.user.id) {
+        return res.status(403).json({ message: 'Forbidden: You can only view an ambulance currently assigned to you' });
+      }
+    } else if (req.user.role !== Role.SUPER_ADMIN) {
+      return res.status(403).json({ message: 'Forbidden: Insufficient permissions to view ambulance fleet details' });
     }
 
     const capabilities = getEquipmentCapabilities(amb.ambulanceType);
@@ -514,8 +693,8 @@ router.post('/register', authenticate, authorize([Role.ADMIN_HOSPITAL, Role.OPER
     fitnessExpiry,
     insuranceExpiry,
     pucExpiry,
-    currentLat = 21.1458,
-    currentLng = 79.0882,
+    currentLat,
+    currentLng,
     organizationType,
     organizationId,
   } = req.body;
@@ -527,11 +706,17 @@ router.post('/register', authenticate, authorize([Role.ADMIN_HOSPITAL, Role.OPER
   try {
     let resolvedHospitalId: string | null = null;
     let resolvedOperatorId: string | null = null;
+    let baseLat: number | null = null;
+    let baseLng: number | null = null;
 
     if (user.role === Role.ADMIN_HOSPITAL) {
       const hosp = await prisma.hospital.findUnique({ where: { adminUserId: user.id } });
       if (!hosp) return res.status(403).json({ status: 'fail', message: 'No hospital linked to your administrator account.' });
       resolvedHospitalId = hosp.id;
+      if (typeof hosp.lat === 'number' && typeof hosp.lng === 'number') {
+        baseLat = hosp.lat;
+        baseLng = hosp.lng;
+      }
     } else if (user.role === Role.OPERATOR_ADMIN) {
       const op = await prisma.ambulanceOperator.findUnique({ where: { adminUserId: user.id } });
       if (!op) return res.status(403).json({ status: 'fail', message: 'No private operator linked to your administrator account.' });
@@ -540,6 +725,25 @@ router.post('/register', authenticate, authorize([Role.ADMIN_HOSPITAL, Role.OPER
       if (organizationType === 'HOSPITAL') resolvedHospitalId = organizationId;
       else if (organizationType === 'PRIVATE_OPERATOR') resolvedOperatorId = organizationId;
     }
+
+    // Resolve initial coordinates without silent arbitrary fallbacks
+    const hasProvidedCoords =
+      currentLat !== undefined &&
+      currentLng !== undefined &&
+      !isNaN(parseFloat(currentLat)) &&
+      !isNaN(parseFloat(currentLng));
+
+    const finalLat = hasProvidedCoords
+      ? parseFloat(currentLat)
+      : baseLat !== null
+      ? baseLat
+      : 21.1458; // Base reference when unlocated
+
+    const finalLng = hasProvidedCoords
+      ? parseFloat(currentLng)
+      : baseLng !== null
+      ? baseLng
+      : 79.0882;
 
     // Check duplicate registration
     const existing = await prisma.ambulance.findFirst({
@@ -560,8 +764,10 @@ router.post('/register', authenticate, authorize([Role.ADMIN_HOSPITAL, Role.OPER
         verificationStatus: 'PENDING',
         maintenanceStatus: 'OPERATIONAL',
         movementStatus: 'STOPPED',
-        currentLat: parseFloat(currentLat),
-        currentLng: parseFloat(currentLng),
+        currentLat: finalLat,
+        currentLng: finalLng,
+        // If coords weren't actively transmitted by GPS, mark lastUpdated as past epoch so it is correctly identified as REGISTERED_ONLY
+        lastUpdated: hasProvidedCoords ? new Date() : new Date(0),
         isDemo: false,
       },
     });
@@ -735,6 +941,57 @@ router.post('/:id/unassign-driver', authenticate, authorize([Role.ADMIN_HOSPITAL
     return res.status(500).json({ status: 'error', message: error.message });
   }
 });
+
+/**
+ * 9. Update Ambulance Vehicle Status / Availability (ADMIN_HOSPITAL, OPERATOR_ADMIN, SUPER_ADMIN)
+ */
+const updateAmbulanceStatusHandler = async (req: AuthRequest, res: any) => {
+  const { id } = req.params;
+  const user = req.user!;
+  const { isAvailable, maintenanceStatus, currentLat, currentLng, ambulanceType } = req.body;
+
+  try {
+    const ambulance = await prisma.ambulance.findUnique({ where: { id } });
+    if (!ambulance) return res.status(404).json({ message: 'Ambulance vehicle not found' });
+
+    // Tenancy isolation check
+    if (user.role === Role.ADMIN_HOSPITAL) {
+      const hosp = await prisma.hospital.findUnique({ where: { adminUserId: user.id } });
+      if (!hosp || ambulance.hospitalId !== hosp.id) {
+        return res.status(403).json({ message: 'Forbidden: You cannot modify vehicles outside your hospital fleet' });
+      }
+    } else if (user.role === Role.OPERATOR_ADMIN) {
+      const op = await prisma.ambulanceOperator.findUnique({ where: { adminUserId: user.id } });
+      if (!op || ambulance.operatorId !== op.id) {
+        return res.status(403).json({ message: 'Forbidden: You cannot modify vehicles outside your private operator fleet' });
+      }
+    }
+
+    const updateData: any = {};
+    if (typeof isAvailable === 'boolean') updateData.isAvailable = isAvailable;
+    if (maintenanceStatus) updateData.maintenanceStatus = maintenanceStatus;
+    if (ambulanceType) updateData.ambulanceType = ambulanceType;
+    if (typeof currentLat === 'number') updateData.currentLat = currentLat;
+    if (typeof currentLng === 'number') updateData.currentLng = currentLng;
+    updateData.lastUpdated = new Date();
+
+    const updated = await prisma.ambulance.update({
+      where: { id },
+      data: updateData,
+    });
+
+    return res.json({
+      status: 'success',
+      message: 'Ambulance vehicle updated successfully.',
+      ambulance: updated,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ status: 'error', message: error.message || 'Failed to update ambulance' });
+  }
+};
+
+router.patch('/:id', authenticate, authorize([Role.ADMIN_HOSPITAL, Role.OPERATOR_ADMIN, Role.SUPER_ADMIN]), updateAmbulanceStatusHandler);
+router.put('/:id', authenticate, authorize([Role.ADMIN_HOSPITAL, Role.OPERATOR_ADMIN, Role.SUPER_ADMIN]), updateAmbulanceStatusHandler);
 
 function getDistance(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371; // Earth's radius in km

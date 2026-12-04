@@ -1,13 +1,21 @@
 import React from 'react';
 import { Home, Building2, ShieldAlert, CalendarCheck, User } from 'lucide-react';
 import { type DashboardTab } from './DashboardSidebar';
+import { type SupportedLanguage } from '../../utils/localization';
+import { getSettingsCopy } from '../../utils/settingsI18n';
 
 interface MobileBottomNavProps {
   activeTab: DashboardTab;
   onSelectTab: (tab: DashboardTab) => void;
+  lang?: SupportedLanguage;
 }
 
-export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({ activeTab, onSelectTab }) => {
+export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
+  activeTab,
+  onSelectTab,
+  lang = 'en',
+}) => {
+  const nav = getSettingsCopy(lang).nav;
   return (
     <nav
       aria-label="Mobile Navigation"
@@ -24,7 +32,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({ activeTab, onS
         }`}
       >
         <Home className="w-5 h-5" />
-        <span className="text-[10px]">Home</span>
+        <span className="text-[10px] truncate max-w-full">{nav.home}</span>
       </button>
 
       {/* 2. Hospitals */}
@@ -38,7 +46,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({ activeTab, onS
         }`}
       >
         <Building2 className="w-5 h-5" />
-        <span className="text-[10px]">Hospitals</span>
+        <span className="text-[10px] truncate max-w-full">{nav.hospitalsShort}</span>
       </button>
 
       {/* 3. Floating Emergency SOS Action */}
@@ -64,7 +72,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({ activeTab, onS
         }`}
       >
         <CalendarCheck className="w-5 h-5" />
-        <span className="text-[10px]">Doctors</span>
+        <span className="text-[10px] truncate max-w-full">{nav.doctorsShort}</span>
       </button>
 
       {/* 5. Profile */}
@@ -78,7 +86,7 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({ activeTab, onS
         }`}
       >
         <User className="w-5 h-5" />
-        <span className="text-[10px]">Profile</span>
+        <span className="text-[10px] truncate max-w-full">{nav.profileShort}</span>
       </button>
     </nav>
   );

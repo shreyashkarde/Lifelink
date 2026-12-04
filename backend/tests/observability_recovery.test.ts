@@ -128,7 +128,12 @@ test('1.2. Public Readiness check verifies database connection latency safely', 
   const data = (await res.json()) as any;
   assert.equal(data.status, 'ready');
   assert.equal(data.database.status, 'connected');
-  assert.equal(data.database.type, 'PostgreSQL');
+  assert.equal(typeof data.database.persistentMultiDevice, 'boolean');
+  assert.ok(data.database.mode);
+  assert.equal(
+    data.database.type,
+    data.database.persistentMultiDevice ? 'PostgreSQL' : 'In-Memory Test Store'
+  );
   assert.equal(typeof data.database.latencyMs, 'number');
 
   // Verify no raw DB credentials or server internals

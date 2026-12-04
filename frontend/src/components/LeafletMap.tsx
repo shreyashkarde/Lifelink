@@ -4,6 +4,7 @@ import 'leaflet/dist/leaflet.css';
 import { Navigation, Compass, AlertTriangle, LocateFixed, ExternalLink } from 'lucide-react';
 import { MAP_CONFIG } from '../config/mapConfig';
 import { fetchDirections, type RouteResult } from '../utils/routingAdapter';
+import { isValidCoordinate } from '../services/locationService';
 
 export interface HospitalMarkerItem {
   id: string;
@@ -39,6 +40,10 @@ export interface AmbulanceMarkerItem {
   isDemo?: boolean;
   dataFreshness?: 'LIVE' | 'STALE' | 'UNAVAILABLE' | 'SIMULATED';
   isEligibleForDispatch?: boolean;
+  isGpsConnected?: boolean;
+  gpsStatus?: 'LIVE_GPS_CONNECTED' | 'BASE_STATION_LOCATION' | 'NO_GPS_FIX' | string;
+  lastGpsTimestamp?: string | number | null;
+  telemetryStatus?: any;
 }
 
 export interface AmbulanceProviderMarkerItem {
@@ -87,19 +92,7 @@ interface LeafletMapProps {
   showLayerControls?: boolean;
 }
 
-function isValidCoord(lat?: number | null, lng?: number | null): lat is number {
-  return (
-    typeof lat === 'number' &&
-    typeof lng === 'number' &&
-    !isNaN(lat) &&
-    !isNaN(lng) &&
-    lat >= -90 &&
-    lat <= 90 &&
-    lng >= -180 &&
-    lng <= 180 &&
-    (lat !== 0 || lng !== 0)
-  );
-}
+const isValidCoord = isValidCoordinate;
 
 // 1. Refined Patient / User Location DivIcon
 const createPatientIcon = () =>
@@ -170,26 +163,30 @@ const createAmbulanceProviderIcon = (isSelected?: boolean, isHelpline?: boolean)
   });
 };
 
-// 4. Refined Moving Ambulance Rig Marker Icon (Only for active live driver app sessions)
+// 4. Refined Ambulance Rig Marker Icon (Distingushes Live GPS from Registered Base Station)
 const createAmbulanceMarkerIcon = (amb: AmbulanceMarkerItem) => {
+  const isLive = Boolean(amb.isGpsConnected || amb.dataFreshness === 'LIVE');
   const isAvailable = amb.operationalStatus === 'AVAILABLE';
-  const badgeBg = isAvailable ? '#059669' : '#d97706';
-  const isOffline = amb.dataFreshness === 'UNAVAILABLE';
-  const opacity = isOffline ? '0.6' : '1.0';
+  const badgeBg = isLive ? (isAvailable ? '#059669' : '#0284c7') : '#64748b';
+  const ringColor = isLive ? '#22c55e' : '#cbd5e1';
+  const pingHtml = isLive
+    ? `<div style="position: absolute; top: -3px; left: -3px; width: 34px; height: 34px; border-radius: 50%; background: rgba(34, 197, 94, 0.35); animation: ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>`
+    : '';
 
   return L.divIcon({
     className: 'custom-amb-pin',
     html: `
-      <div style="position: relative; width: 28px; height: 34px; display: flex; flex-direction: column; align-items: center; opacity: ${opacity}; filter: drop-shadow(0 2px 5px rgba(0,0,0,0.3));">
-        <div style="width: 28px; height: 28px; border-radius: 8px; background: ${badgeBg}; border: 2px solid #ffffff; display: flex; align-items: center; justify-content: center; font-size: 14px; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">
+      <div style="position: relative; width: 32px; height: 38px; display: flex; flex-direction: column; align-items: center; filter: drop-shadow(0 2px 5px rgba(0,0,0,0.35));">
+        ${pingHtml}
+        <div style="width: 28px; height: 28px; border-radius: 8px; background: ${badgeBg}; border: 2px solid ${ringColor}; display: flex; align-items: center; justify-content: center; font-size: 14px; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">
           🚑
         </div>
         <div style="width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 5px solid ${badgeBg}; margin-top: -1px;"></div>
       </div>
     `,
-    iconSize: [28, 34],
-    iconAnchor: [14, 34],
-    popupAnchor: [0, -34],
+    iconSize: [32, 38],
+    iconAnchor: [16, 38],
+    popupAnchor: [0, -38],
   });
 };
 
@@ -227,6 +224,8 @@ export const LeafletMap: React.FC<LeafletMapProps> = ({
   const [tileError, setTileError] = useState(false);
   const [showHospitalsLayer, setShowHospitalsLayer] = useState(true);
   const [showAmbulanceProvidersLayer, setShowAmbulanceProvidersLayer] = useState(true);
+  const [showLiveGpsLayer, setShowLiveGpsLayer] = useState(true);
+  const [showRegisteredFleetLayer, setShowRegisteredFleetLayer] = useState(true);
 
   const activeToken = mapboxToken || import.meta.env.VITE_MAPBOX_TOKEN || '';
 
@@ -584,21 +583,40 @@ export const LeafletMap: React.FC<LeafletMapProps> = ({
       boundsPoints.push([driverLoc![0], driverLoc![1]]);
     }
 
-    // Ambulances List Markers
+    // Ambulances List Markers (Distinguishing Live GPS from Registered Fleet)
     ambulances.forEach((amb) => {
       const aLat = amb.lat ?? amb.currentLat;
       const aLng = amb.lng ?? amb.currentLng;
       if (!isValidCoord(aLat, aLng)) return;
 
+      const isLive = Boolean(amb.isGpsConnected || amb.dataFreshness === 'LIVE');
+      if (isLive && !showLiveGpsLayer) return;
+      if (!isLive && !showRegisteredFleetLayer) return;
+
       const ambMarker = L.marker([aLat!, aLng!], {
         icon: createAmbulanceMarkerIcon(amb),
       }).addTo(map);
 
+      const statusBadge = isLive
+        ? '<div style="font-size:10px;font-weight:bold;color:#047857;background:#ecfdf5;padding:2px 6px;border-radius:4px;display:inline-block;margin-bottom:3px;">● LIVE GPS CONNECTED</div>'
+        : '<div style="font-size:10px;font-weight:bold;color:#475569;background:#f1f5f9;padding:2px 6px;border-radius:4px;display:inline-block;margin-bottom:3px;">○ REGISTERED FLEET (BASE STATION)</div>';
+
+      const speedText = isLive && typeof amb.speedKmH === 'number' && amb.speedKmH > 0
+        ? `<div style="font-size:11px;color:#0284c7;font-weight:600;margin-top:2px;">🏎️ Speed: ${amb.speedKmH} km/h</div>`
+        : '';
+
+      const ownerText = amb.ownerName || amb.ownership
+        ? `<div style="font-size:10px;color:#64748b;margin-top:2px;">Operator: ${amb.ownerName || amb.ownership}</div>`
+        : '';
+
       ambMarker.bindPopup(`
-        <div style="font-family:system-ui,sans-serif; min-width: 150px; padding: 2px;">
-          <div style="font-weight:bold;font-size:12px;color:#0f172a;">Ambulance: ${amb.vehicleNumber}</div>
-          <div style="font-size:11px;color:#475569;margin-top:2px;"><b>Status:</b> ${amb.operationalStatus || 'AVAILABLE'}</div>
-          <div style="font-size:10px;color:#64748b;margin-top:2px;"><b>Data Feed:</b> ${amb.dataFreshness || 'LIVE'}</div>
+        <div style="font-family:system-ui,-apple-system,sans-serif; min-width: 170px; padding: 2px;">
+          ${statusBadge}
+          <div style="font-weight:bold;font-size:13px;color:#0f172a;">Ambulance ${amb.vehicleNumber}</div>
+          <div style="font-size:11px;color:#334155;margin-top:2px;"><b>Type:</b> ${String(amb.ambulanceType || 'BLS').replace(/_/g, ' ')}</div>
+          <div style="font-size:11px;color:#475569;margin-top:1px;"><b>Status:</b> ${amb.operationalStatus || 'AVAILABLE'}</div>
+          ${speedText}
+          ${ownerText}
         </div>
       `);
 
@@ -606,30 +624,39 @@ export const LeafletMap: React.FC<LeafletMapProps> = ({
       boundsPoints.push([aLat!, aLng!]);
     });
 
-    // Nearby Available Drivers
-    nearbyDrivers.forEach((amb) => {
-      if (!isValidCoord(amb.currentLat, amb.currentLng)) return;
-      if (
-        driverLoc &&
-        Math.abs(amb.currentLat - driverLoc[0]) < 0.0001 &&
-        Math.abs(amb.currentLng - driverLoc[1]) < 0.0001
-      ) {
-        return;
-      }
+    // Nearby Available Drivers (streaming active GPS)
+    if (showLiveGpsLayer) {
+      nearbyDrivers.forEach((amb) => {
+        if (!isValidCoord(amb.currentLat, amb.currentLng)) return;
+        if (
+          driverLoc &&
+          Math.abs(amb.currentLat - driverLoc[0]) < 0.0001 &&
+          Math.abs(amb.currentLng - driverLoc[1]) < 0.0001
+        ) {
+          return;
+        }
 
-      const ambMarker = L.marker([amb.currentLat, amb.currentLng], {
-        icon: createAmbulanceMarkerIcon({
-          id: amb.vehicleNumber,
-          vehicleNumber: amb.vehicleNumber,
-          operationalStatus: 'AVAILABLE',
-        }),
-      })
-        .addTo(map)
-        .bindPopup(`<b>Available Ambulance:</b> ${amb.vehicleNumber}`);
+        const ambMarker = L.marker([amb.currentLat, amb.currentLng], {
+          icon: createAmbulanceMarkerIcon({
+            id: amb.vehicleNumber,
+            vehicleNumber: amb.vehicleNumber,
+            operationalStatus: 'AVAILABLE',
+            isGpsConnected: true,
+          }),
+        })
+          .addTo(map)
+          .bindPopup(`
+            <div style="font-family:system-ui,-apple-system,sans-serif; min-width: 150px; padding: 2px;">
+              <div style="font-size:10px;font-weight:bold;color:#047857;background:#ecfdf5;padding:2px 6px;border-radius:4px;display:inline-block;margin-bottom:3px;">● ACTIVE DRIVER GPS</div>
+              <div style="font-weight:bold;font-size:12px;color:#0f172a;">${amb.vehicleNumber}</div>
+              <div style="font-size:11px;color:#64748b;margin-top:2px;">Driver: ${amb.driver?.name || 'Assigned Pilot'}</div>
+            </div>
+          `);
 
-      markersRef.current.push(ambMarker);
-      boundsPoints.push([amb.currentLat, amb.currentLng]);
-    });
+        markersRef.current.push(ambMarker);
+        boundsPoints.push([amb.currentLat, amb.currentLng]);
+      });
+    }
 
     // Auto-fit bounds within sensible zoom limits (only when NO specific facility is selected)
     if (!selectedHospitalId && !selectedAmbulanceProviderId) {
@@ -677,14 +704,29 @@ export const LeafletMap: React.FC<LeafletMapProps> = ({
       let start: [number, number] | null = null;
       let end: [number, number] | null = null;
 
-      if (driverLoc && patientLoc && (!status || status === 'ACCEPTED' || status === 'ARRIVING')) {
+      if (
+        driverLoc &&
+        patientLoc &&
+        (!status ||
+          status === 'ACCEPTED' ||
+          status === 'ARRIVING' ||
+          status === 'AMBULANCE_ARRIVING')
+      ) {
         start = driverLoc;
         end = patientLoc;
-      } else if (patientLoc && hospitalLoc && status === 'IN_TRANSIT') {
-        start = patientLoc;
+      } else if (
+        hospitalLoc &&
+        (driverLoc || patientLoc) &&
+        (status === 'PATIENT_PICKED_UP' || status === 'IN_TRANSIT')
+      ) {
+        start = (driverLoc || patientLoc) || null;
         end = hospitalLoc;
-      } else if (driverLoc && hospitalLoc && (status === 'AT_HOSPITAL' || status === 'COMPLETED')) {
-        start = driverLoc;
+      } else if (
+        hospitalLoc &&
+        (driverLoc || patientLoc) &&
+        (status === 'AT_HOSPITAL' || status === 'AT_DESTINATION' || status === 'COMPLETED')
+      ) {
+        start = (driverLoc || patientLoc) || null;
         end = hospitalLoc;
       } else if (patientLoc && nearbyDrivers.length > 0) {
         start = [nearbyDrivers[0].currentLat, nearbyDrivers[0].currentLng];
@@ -786,7 +828,7 @@ export const LeafletMap: React.FC<LeafletMapProps> = ({
           type="button"
           onClick={handleRecenter}
           title="Recenter Map"
-          aria-label="Recenter map to patient or Nagpur center"
+          aria-label="Recenter map to active location or facilities"
           className="p-2 rounded-xl bg-white/95 dark:bg-slate-900/95 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200/90 dark:border-slate-700/90 shadow-md backdrop-blur-md transition-all cursor-pointer flex items-center justify-center focus:outline-none focus:ring-2 focus:ring-teal-500"
         >
           <LocateFixed className="w-4 h-4 text-teal-600 dark:text-teal-400" />
@@ -794,7 +836,7 @@ export const LeafletMap: React.FC<LeafletMapProps> = ({
       </div>
 
       {/* Layer Filter Controls */}
-      {showLayerControls && (hospitals.length > 0 || ambulanceProviders.length > 0) && (
+      {showLayerControls && (hospitals.length > 0 || ambulanceProviders.length > 0 || ambulances.length > 0) && (
         <div className="absolute top-3 left-3 z-[400] bg-white/95 dark:bg-slate-900/95 border border-slate-200/90 dark:border-slate-800 shadow-md rounded-xl p-1 flex flex-wrap items-center gap-1.5 backdrop-blur-md text-[11px] font-semibold select-none max-w-[calc(100%-60px)]">
           {hospitals.length > 0 && (
             <button
@@ -821,14 +863,36 @@ export const LeafletMap: React.FC<LeafletMapProps> = ({
               }`}
             >
               <span className={`w-2 h-2 rounded-full ${showAmbulanceProvidersLayer ? 'bg-purple-600' : 'bg-slate-400'}`}></span>
-              <span>Ambulance Stations ({ambulanceProviders.length})</span>
+              <span>Ambulance Desks ({ambulanceProviders.length})</span>
             </button>
           )}
           {ambulances.length > 0 && (
-            <span className="px-2 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-800 flex items-center gap-1 text-[10px]">
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
-              <span>Live Rigs ({ambulances.length})</span>
-            </span>
+            <>
+              <button
+                type="button"
+                onClick={() => setShowLiveGpsLayer((prev) => !prev)}
+                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                  showLiveGpsLayer
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
+                    : 'bg-transparent text-slate-400 opacity-60'
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${showLiveGpsLayer ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}`}></span>
+                <span>Live GPS ({ambulances.filter((a) => a.isGpsConnected || a.dataFreshness === 'LIVE').length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRegisteredFleetLayer((prev) => !prev)}
+                className={`px-2.5 py-1 rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                  showRegisteredFleetLayer
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700'
+                    : 'bg-transparent text-slate-400 opacity-60'
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${showRegisteredFleetLayer ? 'bg-slate-500' : 'bg-slate-400'}`}></span>
+                <span>Registered Fleet ({ambulances.filter((a) => !a.isGpsConnected && a.dataFreshness !== 'LIVE').length})</span>
+              </button>
+            </>
           )}
         </div>
       )}

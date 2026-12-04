@@ -16,6 +16,9 @@ interface ReadinessData {
   database?: {
     status: string;
     type?: string;
+    mode?: string;
+    persistentMultiDevice?: boolean;
+    demoAccountsSeeded?: boolean;
     latencyMs?: number;
     message?: string;
   };
@@ -48,7 +51,7 @@ export const SystemHealthModal: React.FC<{ isOpen: boolean; onClose: () => void 
       const readyData = await readyRes.json();
       setReadiness(readyData);
     } catch (err: any) {
-      setError(err?.message || 'Failed to reach LifeLink Backend API. Ensure backend server is running on port 5001.');
+      setError(err?.message || `Failed to reach LifeLink Backend API at ${baseUrl}. Ensure backend server is running (default port 5001).`);
     } finally {
       setLoading(false);
     }
@@ -63,6 +66,10 @@ export const SystemHealthModal: React.FC<{ isOpen: boolean; onClose: () => void 
   if (!isOpen) return null;
 
   const isDbReady = readiness?.database?.status === 'connected';
+  const isInMemorySandbox =
+    readiness?.database?.mode === 'in_memory_dev_sandbox' ||
+    readiness?.database?.mode === 'test_in_memory' ||
+    readiness?.database?.persistentMultiDevice === false;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fadeIn">
@@ -128,9 +135,9 @@ export const SystemHealthModal: React.FC<{ isOpen: boolean; onClose: () => void 
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
                   <Database className="w-3.5 h-3.5 text-indigo-400" />
-                  PostgreSQL DB
+                  {isDbReady && isInMemorySandbox ? 'Local Dev/Demo Store' : 'PostgreSQL DB'}
                 </span>
-                {isDbReady ? (
+                {isDbReady && !isInMemorySandbox ? (
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
                 ) : (
                   <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
@@ -138,10 +145,18 @@ export const SystemHealthModal: React.FC<{ isOpen: boolean; onClose: () => void 
               </div>
               <div className="mt-3">
                 <div className="text-sm font-bold font-mono">
-                  {isDbReady ? 'CONNECTED' : 'DISCONNECTED'}
+                  {isDbReady
+                    ? isInMemorySandbox
+                      ? 'LOCAL SANDBOX'
+                      : 'CONNECTED'
+                    : 'DISCONNECTED'}
                 </div>
                 <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                  {isDbReady ? `${readiness?.database?.latencyMs}ms latency` : 'Service offline (503)'}
+                  {isDbReady
+                    ? isInMemorySandbox
+                      ? `Single-node dev only (${readiness?.database?.latencyMs ?? 0}ms)`
+                      : `Shared multi-device (${readiness?.database?.latencyMs ?? 0}ms)`
+                    : 'Service offline (503)'}
                 </div>
               </div>
             </div>

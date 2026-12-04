@@ -353,7 +353,7 @@ before(async () => {
   testDoctorSlot = await prisma.doctorSlot.create({
     data: {
       doctorId: testDoctor.id,
-      date: '2026-10-28',
+      date: new Date(Date.now() + 86400000 * 2).toISOString().slice(0, 10),
       startTime: '10:00',
       endTime: '11:00',
       maxPatients: 5,
@@ -947,7 +947,7 @@ test('4.2. Resource Management: Updates bed availability and reflects in public 
 
 test('4.3. Appointment Token Uniqueness: Consecutive bookings generate distinct non-colliding tokens', async () => {
   const s1 = await prisma.doctorSlot.create({
-    data: { doctorId: testDoctor.id, date: '2026-10-28', startTime: '11:00', endTime: '12:00', maxPatients: 5, bookedCount: 0 },
+    data: { doctorId: testDoctor.id, date: new Date(Date.now() + 86400000 * 2).toISOString().slice(0, 10), startTime: '11:00', endTime: '12:00', maxPatients: 5, bookedCount: 0 },
   });
 
   const patient2 = await prisma.user.create({

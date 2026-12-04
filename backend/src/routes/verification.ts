@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, Response } from 'express';
 import { Role, VerificationState } from '@prisma/client';
 import { authenticate, authorize, AuthRequest } from '../middleware/auth';
 import prisma from '../db';
@@ -8,8 +8,121 @@ import { notifyDriverVerification, notifyOrganizationApproval } from '../service
 
 const router = Router();
 
-// Only authorized verification staff / Super Admin can perform verification reviews
-router.use(authenticate, authorize([Role.SUPER_ADMIN, 'VERIFICATION_ADMIN']));
+// Middleware helper for Admin verification tasks
+const requireVerificationAdmin = [authenticate, authorize([Role.SUPER_ADMIN, 'VERIFICATION_ADMIN'])];
+
+/**
+ * POST /api/v1/verification/disputes
+ * Any authenticated doctor, hospital admin, or operator can file a verification dispute.
+ */
+router.post('/disputes', authenticate, async (req: AuthRequest, res) => {
+  try {
+    const { entityType, entityId, reason, evidenceDocuments } = req.body;
+
+    const allowedTypes = ['DOCTOR', 'HOSPITAL', 'AMBULANCE_OPERATOR'];
+    if (!entityType || !allowedTypes.includes(entityType)) {
+      return res.status(400).json({
+        success: false,
+        status: 'fail',
+        message: `entityType must be one of: ${allowedTypes.join(', ')}`,
+      });
+    }
+
+    if (!entityId || !reason || typeof reason !== 'string' || reason.trim().length < 10) {
+      return res.status(400).json({
+        success: false,
+        status: 'fail',
+        message: 'entityId and a descriptive reason (at least 10 characters) are required.',
+      });
+    }
+
+    // Ownership & Tenancy Verification
+    if (req.user!.role !== Role.SUPER_ADMIN) {
+      if (entityType === 'DOCTOR') {
+        const doc = await prisma.doctor.findUnique({ where: { id: entityId } });
+        if (!doc || doc.userId !== req.user!.id) {
+          return res.status(403).json({
+            success: false,
+            status: 'fail',
+            message: 'Forbidden: You can only file verification disputes for your own practitioner profile.',
+          });
+        }
+      } else if (entityType === 'HOSPITAL') {
+        const hosp = await prisma.hospital.findUnique({ where: { id: entityId } });
+        if (!hosp || hosp.adminUserId !== req.user!.id) {
+          return res.status(403).json({
+            success: false,
+            status: 'fail',
+            message: 'Forbidden: You can only file verification disputes for your own hospital.',
+          });
+        }
+      } else if (entityType === 'AMBULANCE_OPERATOR') {
+        const op = await prisma.ambulanceOperator.findUnique({ where: { id: entityId } });
+        if (!op || op.adminUserId !== req.user!.id) {
+          return res.status(403).json({
+            success: false,
+            status: 'fail',
+            message: 'Forbidden: You can only file verification disputes for your own ambulance operation.',
+          });
+        }
+      }
+    }
+
+    const dispute = await prisma.verificationDispute.create({
+      data: {
+        entityType,
+        entityId,
+        applicantId: req.user!.id,
+        reason: reason.trim(),
+        evidenceDocuments: evidenceDocuments || null,
+        status: 'OPEN',
+      },
+    });
+
+    // Record audit log
+    await prisma.verificationAuditLog.create({
+      data: {
+        actorId: req.user!.id,
+        action: 'VERIFICATION_DISPUTE_FILED',
+        targetEntityType: entityType,
+        targetEntityId: entityId,
+        newState: 'DISPUTE_OPEN',
+        reviewMethod: 'APPLICANT_SUBMISSION',
+        notes: reason.slice(0, 500),
+      },
+    }).catch(() => {});
+
+    return res.status(201).json({
+      success: true,
+      status: 'success',
+      message: 'Verification dispute filed successfully. A Super Admin will review your evidence.',
+      dispute,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, status: 'error', message: error.message || 'Failed to file dispute' });
+  }
+});
+
+/**
+ * GET /api/v1/verification/disputes/my
+ * Returns verification disputes filed by the authenticated user.
+ */
+router.get('/disputes/my', authenticate, async (req: AuthRequest, res) => {
+  try {
+    const disputes = await prisma.verificationDispute.findMany({
+      where: { applicantId: req.user!.id },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return res.json({
+      success: true,
+      count: disputes.length,
+      disputes,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch disputes' });
+  }
+});
 
 /**
  * POST /api/v1/verification/review
@@ -17,7 +130,7 @@ router.use(authenticate, authorize([Role.SUPER_ADMIN, 'VERIFICATION_ADMIN']));
  * Never fabricates verification results or claims external government DB connectivity.
  * Explicitly records the reviewer ID, timestamp, and review method.
  */
-router.post('/review', async (req: AuthRequest, res) => {
+router.post('/review', requireVerificationAdmin, async (req: AuthRequest, res: Response) => {
   const { entityType, entityId, status, reviewMethod, reviewNotes } = req.body;
 
   if (!entityType || !entityId || !status) {
@@ -157,7 +270,7 @@ router.post('/review', async (req: AuthRequest, res) => {
  * POST /api/v1/verification/suspend-account
  * Suspends an account and immediately invalidates all active sessions/refresh tokens.
  */
-router.post('/suspend-account', async (req: AuthRequest, res) => {
+router.post('/suspend-account', requireVerificationAdmin, async (req: AuthRequest, res: Response) => {
   const { userId, reason } = req.body;
   if (!userId || !reason) {
     return res.status(400).json({ status: 'fail', message: 'userId and reason are required.' });
@@ -207,7 +320,7 @@ router.post('/suspend-account', async (req: AuthRequest, res) => {
  * POST /api/v1/verification/reactivate-account
  * Reactivates a suspended user account with reviewer identity, reason, and audit logging.
  */
-router.post('/reactivate-account', async (req: AuthRequest, res) => {
+router.post('/reactivate-account', requireVerificationAdmin, async (req: AuthRequest, res: Response) => {
   const { userId, reason } = req.body;
   if (!userId || !reason) {
     return res.status(400).json({ status: 'fail', message: 'userId and reason are required.' });
@@ -252,7 +365,7 @@ router.post('/reactivate-account', async (req: AuthRequest, res) => {
  * GET /api/v1/verification/audit-logs
  * Retrieves verification audit trail.
  */
-router.get('/audit-logs', async (req: AuthRequest, res) => {
+router.get('/audit-logs', requireVerificationAdmin, async (req: AuthRequest, res: Response) => {
   try {
     const logs = await prisma.verificationAuditLog.findMany();
     return res.status(200).json({

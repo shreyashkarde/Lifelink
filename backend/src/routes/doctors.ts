@@ -4,8 +4,38 @@ import prisma from '../db';
 import { authenticate, AuthRequest } from '../middleware/auth';
 import { MEDICAL_SPECIALIZATIONS } from '../constants/specializations';
 import { doctorDirectoryPipeline } from '../services/doctorDirectoryPipelineService';
+import { isSlotInPastIST, getTodayDateStringIST, generateTimeSlots } from '../utils/localization';
 
 const router = Router();
+
+// Haversine distance formula (in km)
+function haversineDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371; // Earth's radius in km
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 10) / 10;
+}
+
+function formatDistance(distanceKm: number): string {
+  if (distanceKm < 1) {
+    return `${Math.round(distanceKm * 1000)} m away`;
+  }
+  return `${distanceKm.toFixed(1)} km away`;
+}
+
+function isDoctorVerified(d: any): boolean {
+  if (d.bookingEnabled === false) return false;
+  const status = d.verificationStatus || (d.sourceUrl ? 'PUBLIC_DIRECTORY_LISTED' : 'VERIFIED_PARTNER');
+  if (status === 'PUBLIC_DIRECTORY_LISTED' || status === 'IMPORTED_SOURCE_FOUND') return false;
+  return status === 'VERIFIED_PARTNER' || status === 'APPROVED' || d.bookingEnabled === true;
+}
 
 // Helper to resolve the hospital managed by the logged-in admin
 async function getAdminHospital(userId: string, role?: Role) {
@@ -28,17 +58,36 @@ async function getAdminHospital(userId: string, role?: Role) {
 // Public & Patient Doctor Endpoints
 // -------------------------------------------------------------
 
-// GET /api/doctors - List active doctors, filterable by hospitalId, specialization, and search query
+// GET /api/doctors - Search and filter doctors with verified priority, location & slot availability
 router.get('/', async (req, res) => {
   try {
     const hospitalId = req.query.hospitalId as string | undefined;
     const rawSpecialization = (req.query.specialization || req.query.specialty) as string | undefined;
     const specialization = rawSpecialization ? rawSpecialization.replace(/\s+/g, ' ').trim() : undefined;
-    const rawSearch = req.query.search as string | undefined;
+    const rawSearch = (req.query.search || req.query.q || req.query.name) as string | undefined;
     const search = rawSearch ? rawSearch.replace(/\s+/g, ' ').trim().toLowerCase() : undefined;
+    const tehsil = (req.query.tehsil as string | undefined)?.trim();
+    const city = (req.query.city as string | undefined)?.trim();
+    const verificationStatus = (req.query.verificationStatus as string | undefined)?.trim();
+    const verifiedOnly = req.query.verifiedOnly === 'true' || req.query.verified === 'true' || req.query.isVerified === 'true';
+    const sortBy = (req.query.sortBy as string | undefined)?.trim() || 'verified_first';
+
+    // Geolocation parameters for distance filtering
+    const rawLat = req.query.lat ? parseFloat(String(req.query.lat)) : undefined;
+    const rawLng = req.query.lng ? parseFloat(String(req.query.lng)) : undefined;
+    const userLat = typeof rawLat === 'number' && !isNaN(rawLat) ? rawLat : undefined;
+    const userLng = typeof rawLng === 'number' && !isNaN(rawLng) ? rawLng : undefined;
+    const rawRadius = req.query.radiusKm ? parseFloat(String(req.query.radiusKm)) : req.query.radius ? parseFloat(String(req.query.radius)) : undefined;
+    const radiusKm = typeof rawRadius === 'number' && !isNaN(rawRadius) ? rawRadius : undefined;
+
+    const includeSlots = req.query.includeSlots !== 'false';
+    const paginated = req.query.paginated === 'true';
+    const pageNum = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+    const limitNum = req.query.limit ? Math.min(200, Math.max(1, parseInt(String(req.query.limit), 10) || 50)) : undefined;
 
     const whereClause: any = { isActive: true };
     if (hospitalId) whereClause.hospitalId = hospitalId;
+    if (verificationStatus) whereClause.verificationStatus = verificationStatus;
 
     let doctors = await prisma.doctor.findMany({
       where: whereClause,
@@ -48,6 +97,8 @@ router.get('/', async (req, res) => {
             id: true,
             name: true,
             address: true,
+            city: true,
+            locality: true,
             contactNumber: true,
             lat: true,
             lng: true,
@@ -55,12 +106,52 @@ router.get('/', async (req, res) => {
             sourceUrl: true,
           },
         },
-        affiliations: true,
+        affiliations: {
+          include: {
+            hospital: {
+              select: {
+                id: true,
+                name: true,
+                address: true,
+                city: true,
+              },
+            },
+          },
+        },
       },
-      orderBy: { name: 'asc' },
     });
 
-    // Substring & case-insensitive specialization filtering across primary specialty, designation, and specialtiesList
+    // 1. City Filtering (Initial pilot: Nagpur; ready for nationwide expansion)
+    if (city && city !== 'ALL') {
+      const cityLower = city.toLowerCase();
+      doctors = doctors.filter((d: any) => {
+        const directCity = d.city && String(d.city).toLowerCase() === cityLower;
+        const hospCity = d.hospital?.city && String(d.hospital.city).toLowerCase() === cityLower;
+        const clinicMatch = d.clinicAddress && String(d.clinicAddress).toLowerCase().includes(cityLower);
+        const profMatch = d.professionalAddress && String(d.professionalAddress).toLowerCase().includes(cityLower);
+        const hospAddrMatch = d.hospital?.address && String(d.hospital.address).toLowerCase().includes(cityLower);
+        const affCityMatch = Array.isArray(d.affiliations) && d.affiliations.some((a: any) =>
+          a.hospital?.city && String(a.hospital.city).toLowerCase() === cityLower
+        );
+        return directCity || hospCity || clinicMatch || profMatch || hospAddrMatch || affCityMatch;
+      });
+    }
+
+    // 2. Tehsil / Locality Filtering
+    if (tehsil && tehsil !== 'ALL') {
+      const tehsilLower = tehsil.toLowerCase();
+      doctors = doctors.filter((d: any) => {
+        const directTehsil = d.tehsil && String(d.tehsil).toLowerCase() === tehsilLower;
+        const hospTehsil = d.hospital?.tehsil && String(d.hospital.tehsil).toLowerCase() === tehsilLower;
+        const hospLocality = d.hospital?.locality && String(d.hospital.locality).toLowerCase().includes(tehsilLower);
+        const clinicMatch = d.clinicAddress && String(d.clinicAddress).toLowerCase().includes(tehsilLower);
+        const profMatch = d.professionalAddress && String(d.professionalAddress).toLowerCase().includes(tehsilLower);
+        const hospAddr = d.hospital?.address && String(d.hospital.address).toLowerCase().includes(tehsilLower);
+        return directTehsil || hospTehsil || hospLocality || clinicMatch || profMatch || hospAddr;
+      });
+    }
+
+    // 3. Substring & case-insensitive specialization filtering across primary specialty, designation, and specialtiesList
     if (specialization && specialization !== 'ALL') {
       const specLower = specialization.toLowerCase().trim();
       doctors = doctors.filter((d: any) => {
@@ -71,6 +162,7 @@ router.get('/', async (req, res) => {
       });
     }
 
+    // 4. Free-text search across doctor name, specialty, qualifications, registration, hospital, and address
     if (search) {
       doctors = doctors.filter(
         (d: any) =>
@@ -78,9 +170,150 @@ router.get('/', async (req, res) => {
           (d.specialization && d.specialization.toLowerCase().includes(search)) ||
           (d.designation && d.designation.toLowerCase().includes(search)) ||
           (d.qualifications && d.qualifications.toLowerCase().includes(search)) ||
+          (d.professionalAddress && d.professionalAddress.toLowerCase().includes(search)) ||
+          (d.clinicAddress && d.clinicAddress.toLowerCase().includes(search)) ||
+          (d.hospital?.name && d.hospital.name.toLowerCase().includes(search)) ||
+          (d.hospital?.tehsil && d.hospital.tehsil.toLowerCase().includes(search)) ||
+          (d.hospital?.locality && d.hospital.locality.toLowerCase().includes(search)) ||
           (d.registrationNumber && d.registrationNumber.toLowerCase().includes(search)) ||
           (Array.isArray(d.specialtiesList) && d.specialtiesList.some((s: string) => s.toLowerCase().includes(search)))
       );
+    }
+
+    // 5. Verified-Only filter
+    if (verifiedOnly) {
+      doctors = doctors.filter((d: any) => isDoctorVerified(d));
+    }
+
+    // 6. Geolocation Proximity calculation (Haversine straight-line distance)
+    if (userLat !== undefined && userLng !== undefined) {
+      doctors = doctors.map((d: any) => {
+        const hospLat = d.hospital?.lat;
+        const hospLng = d.hospital?.lng;
+        if (typeof hospLat === 'number' && typeof hospLng === 'number') {
+          const distanceKm = haversineDistanceKm(userLat, userLng, hospLat, hospLng);
+          return {
+            ...d,
+            distanceKm,
+            distanceFormatted: formatDistance(distanceKm),
+          };
+        }
+        return d;
+      });
+
+      if (radiusKm !== undefined) {
+        doctors = doctors.filter((d: any) => d.distanceKm === undefined || d.distanceKm <= radiusKm);
+      }
+    }
+
+    // 7. Attach Real Upcoming Slots and Verification Badges
+    const todayStr = getTodayDateStringIST();
+    if (includeSlots) {
+      const bookableDocIds = doctors
+        .filter((d: any) => d.bookingEnabled !== false && d.verificationStatus !== 'PUBLIC_DIRECTORY_LISTED')
+        .map((d: any) => d.id);
+
+      let upcomingSlots: any[] = [];
+      if (bookableDocIds.length > 0) {
+        upcomingSlots = await prisma.doctorSlot.findMany({
+          where: {
+            doctorId: { in: bookableDocIds },
+            isBlocked: false,
+            date: { gte: todayStr },
+          },
+          orderBy: [{ date: 'asc' }, { startTime: 'asc' }],
+        });
+      }
+
+      const slotsByDoc = new Map<string, any[]>();
+      for (const s of upcomingSlots) {
+        if (!slotsByDoc.has(s.doctorId)) slotsByDoc.set(s.doctorId, []);
+        slotsByDoc.get(s.doctorId)!.push(s);
+      }
+
+      doctors = doctors.map((d: any) => {
+        const verified = isDoctorVerified(d);
+        const docSlots = slotsByDoc.get(d.id) || [];
+        const isDoctorOnLeave = (slotDate: string) =>
+          Array.isArray(d.unavailableDates) && d.unavailableDates.includes(slotDate);
+
+        const validSlots = docSlots.filter((s: any) => {
+          const remainingCapacity = Math.max(0, s.maxPatients - s.bookedCount);
+          const isPast = isSlotInPastIST(s.date, s.startTime);
+          const onLeave = isDoctorOnLeave(s.date);
+          return remainingCapacity > 0 && !isPast && !onLeave;
+        });
+
+        const nextAvailableSlot = validSlots.length > 0 ? {
+          id: validSlots[0].id,
+          date: validSlots[0].date,
+          startTime: validSlots[0].startTime,
+          endTime: validSlots[0].endTime,
+          remainingCapacity: Math.max(0, validSlots[0].maxPatients - validSlots[0].bookedCount),
+          slotDurationMinutes: validSlots[0].slotDurationMinutes || d.defaultSlotDuration || 15,
+        } : null;
+
+        return {
+          ...d,
+          isVerified: verified,
+          verificationBadge: verified ? 'MMC_VERIFIED_PARTNER' : (d.verificationStatus || 'PUBLIC_DIRECTORY_LISTED'),
+          availableSlotsCount: validSlots.length,
+          nextAvailableSlot,
+        };
+      });
+    } else {
+      doctors = doctors.map((d: any) => {
+        const verified = isDoctorVerified(d);
+        return {
+          ...d,
+          isVerified: verified,
+          verificationBadge: verified ? 'MMC_VERIFIED_PARTNER' : (d.verificationStatus || 'PUBLIC_DIRECTORY_LISTED'),
+        };
+      });
+    }
+
+    // 8. Sorting - Prioritize verified doctors by default
+    if (sortBy === 'distance' && userLat !== undefined && userLng !== undefined) {
+      doctors.sort((a: any, b: any) => (a.distanceKm ?? 9999) - (b.distanceKm ?? 9999));
+    } else if (sortBy === 'experience_desc') {
+      doctors.sort((a: any, b: any) => (b.experienceYears || 0) - (a.experienceYears || 0));
+    } else if (sortBy === 'fee_asc') {
+      doctors.sort((a: any, b: any) => (a.consultationFee ?? 0) - (b.consultationFee ?? 0));
+    } else if (sortBy === 'fee_desc') {
+      doctors.sort((a: any, b: any) => (b.consultationFee ?? 0) - (a.consultationFee ?? 0));
+    } else if (sortBy === 'name_asc') {
+      doctors.sort((a: any, b: any) => a.name.localeCompare(b.name));
+    } else {
+      // Default: verified_first (Verified doctors first, then by experience desc, then by name asc)
+      doctors.sort((a: any, b: any) => {
+        const aVer = isDoctorVerified(a) ? 1 : 0;
+        const bVer = isDoctorVerified(b) ? 1 : 0;
+        if (aVer !== bVer) return bVer - aVer;
+        const expDiff = (b.experienceYears || 0) - (a.experienceYears || 0);
+        if (expDiff !== 0) return expDiff;
+        return a.name.localeCompare(b.name);
+      });
+    }
+
+    const total = doctors.length;
+    if (limitNum) {
+      const skip = (pageNum - 1) * limitNum;
+      doctors = doctors.slice(skip, skip + limitNum);
+    }
+
+    if (paginated) {
+      return res.json({
+        success: true,
+        data: doctors,
+        meta: {
+          total,
+          page: pageNum,
+          limit: limitNum || total,
+          totalPages: limitNum ? Math.ceil(total / limitNum) || 1 : 1,
+          pilotCity: 'Nagpur',
+          supportedCities: ['Nagpur', 'Mumbai', 'Pune', 'Delhi', 'Bengaluru', 'Hyderabad', 'Chennai'],
+        },
+      });
     }
 
     return res.json(doctors);
@@ -94,7 +327,7 @@ router.get('/specializations', (req, res) => {
   return res.json(MEDICAL_SPECIALIZATIONS);
 });
 
-// GET /api/doctors/:id - Get single doctor details
+// GET /api/doctors/:id - Get single doctor details with verification status and live slot preview
 router.get('/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -106,12 +339,28 @@ router.get('/:id', async (req, res) => {
             id: true,
             name: true,
             address: true,
+            city: true,
+            locality: true,
             contactNumber: true,
             lat: true,
             lng: true,
+            website: true,
+            sourceUrl: true,
           },
         },
-        affiliations: true,
+        affiliations: {
+          include: {
+            hospital: {
+              select: {
+                id: true,
+                name: true,
+                address: true,
+                city: true,
+                contactNumber: true,
+              },
+            },
+          },
+        },
       },
     });
 
@@ -119,13 +368,55 @@ router.get('/:id', async (req, res) => {
       return res.status(404).json({ message: 'Doctor not found' });
     }
 
-    return res.json(doctor);
+    const verified = isDoctorVerified(doctor);
+    let nextAvailableSlot = null;
+    let availableSlotsCount = 0;
+
+    if (doctor.bookingEnabled !== false && doctor.verificationStatus !== 'PUBLIC_DIRECTORY_LISTED') {
+      const todayStr = getTodayDateStringIST();
+      const slots = await prisma.doctorSlot.findMany({
+        where: {
+          doctorId: doctor.id,
+          isBlocked: false,
+          date: { gte: todayStr },
+        },
+        orderBy: [{ date: 'asc' }, { startTime: 'asc' }],
+      });
+
+      const isDoctorOnLeave = (slotDate: string) =>
+        Array.isArray((doctor as any).unavailableDates) && (doctor as any).unavailableDates.includes(slotDate);
+
+      const validSlots = slots.filter((s: any) => {
+        const remainingCapacity = Math.max(0, s.maxPatients - s.bookedCount);
+        const isPast = isSlotInPastIST(s.date, s.startTime);
+        const onLeave = isDoctorOnLeave(s.date);
+        return remainingCapacity > 0 && !isPast && !onLeave;
+      });
+
+      availableSlotsCount = validSlots.length;
+      if (validSlots.length > 0) {
+        nextAvailableSlot = {
+          id: validSlots[0].id,
+          date: validSlots[0].date,
+          startTime: validSlots[0].startTime,
+          endTime: validSlots[0].endTime,
+          remainingCapacity: Math.max(0, validSlots[0].maxPatients - validSlots[0].bookedCount),
+          slotDurationMinutes: validSlots[0].slotDurationMinutes || (doctor as any).defaultSlotDuration || 15,
+        };
+      }
+    }
+
+    return res.json({
+      ...doctor,
+      isVerified: verified,
+      verificationBadge: verified ? 'MMC_VERIFIED_PARTNER' : ((doctor as any).verificationStatus || 'PUBLIC_DIRECTORY_LISTED'),
+      availableSlotsCount,
+      nextAvailableSlot,
+    });
   } catch (error: any) {
     return res.status(500).json({ message: error.message || 'Failed to fetch doctor' });
   }
 });
-
-import { isSlotInPastIST, generateTimeSlots } from '../utils/localization';
 
 // GET /api/doctors/:id/slots?date=YYYY-MM-DD
 // PATIENT PRIVACY GUARANTEE: Returns ONLY remaining capacity count and availability. NEVER patient identities!
@@ -242,7 +533,18 @@ router.post('/', authenticate, async (req: AuthRequest, res) => {
       return res.status(404).json({ message: 'Admin hospital not found' });
     }
 
-    const { name, specialization, qualifications, experienceYears, consultationFee, defaultSlotDuration } = req.body;
+    const {
+      name,
+      specialization,
+      qualifications,
+      experienceYears,
+      consultationFee,
+      defaultSlotDuration,
+      registrationNumber,
+      registrationAuthority,
+      verificationStatus,
+      designation,
+    } = req.body;
 
     if (!name || !specialization) {
       return res.status(400).json({ message: 'Name and specialization are required' });
@@ -254,6 +556,10 @@ router.post('/', authenticate, async (req: AuthRequest, res) => {
         name: name.trim(),
         specialization: specialization.trim(),
         qualifications: qualifications ? String(qualifications).trim() : null,
+        registrationNumber: registrationNumber ? String(registrationNumber).trim() : null,
+        registrationAuthority: registrationAuthority ? String(registrationAuthority).trim() : 'Maharashtra Medical Council',
+        verificationStatus: verificationStatus ? String(verificationStatus).trim() : 'VERIFIED_PARTNER',
+        designation: designation ? String(designation).trim() : 'Attending Consultant',
         experienceYears: experienceYears ? parseInt(experienceYears) : 0,
         consultationFee: consultationFee ? parseFloat(consultationFee) : 0,
         defaultSlotDuration: defaultSlotDuration ? parseInt(defaultSlotDuration) : 15,
@@ -291,14 +597,29 @@ router.put('/:id', authenticate, async (req: AuthRequest, res) => {
       });
     }
 
-    const { name, specialization, qualifications, experienceYears, consultationFee, isActive } = req.body;
+    const {
+      name,
+      specialization,
+      qualifications,
+      experienceYears,
+      consultationFee,
+      isActive,
+      registrationNumber,
+      registrationAuthority,
+      verificationStatus,
+      designation,
+    } = req.body;
 
     const updated = await prisma.doctor.update({
       where: { id },
       data: {
         ...(name !== undefined && { name: name.trim() }),
         ...(specialization !== undefined && { specialization: specialization.trim() }),
-        ...(qualifications !== undefined && { qualifications: String(qualifications).trim() }),
+        ...(qualifications !== undefined && { qualifications: qualifications ? String(qualifications).trim() : null }),
+        ...(registrationNumber !== undefined && { registrationNumber: registrationNumber ? String(registrationNumber).trim() : null }),
+        ...(registrationAuthority !== undefined && { registrationAuthority: registrationAuthority ? String(registrationAuthority).trim() : null }),
+        ...(verificationStatus !== undefined && { verificationStatus: verificationStatus ? String(verificationStatus).trim() : null }),
+        ...(designation !== undefined && { designation: designation ? String(designation).trim() : null }),
         ...(experienceYears !== undefined && { experienceYears: parseInt(experienceYears) }),
         ...(consultationFee !== undefined && { consultationFee: parseFloat(consultationFee) }),
         ...(isActive !== undefined && { isActive: Boolean(isActive) }),

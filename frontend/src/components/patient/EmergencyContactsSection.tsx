@@ -8,37 +8,48 @@ import {
   CheckCircle2,
   ShieldAlert,
   MessageSquare,
-  Sparkles,
-  Info
+  Pencil,
+  X,
 } from 'lucide-react';
-import { formatIndianPhone, validateIndianPhone } from '../../utils/localization';
+import { formatIndianPhone } from '../../utils/localization';
 
 interface EmergencyContactsSectionProps {
   apiFetch: (url: string, options?: any) => Promise<any>;
   currentLat?: number;
   currentLng?: number;
+  onContactsChange?: (contacts: any[]) => void;
 }
 
 export const EmergencyContactsSection: React.FC<EmergencyContactsSectionProps> = ({
   apiFetch,
   currentLat,
   currentLng,
+  onContactsChange,
 }) => {
   const [contacts, setContacts] = useState<any[]>([]);
   const [customAlertMessage, setCustomAlertMessage] = useState('');
   const [loading, setLoading] = useState(false);
   const [savingContact, setSavingContact] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
   const [savingMessage, setSavingMessage] = useState(false);
   const [notifying, setNotifying] = useState(false);
   const [actionSuccess, setActionSuccess] = useState('');
   const [actionError, setActionError] = useState('');
 
-  // Form inputs
+  // Form inputs (Add)
   const [nameInput, setNameInput] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [emailInput, setEmailInput] = useState('');
   const [relationInput, setContactRelation] = useState('Parent');
   const [canReceiveTripUpdates, setCanReceiveTripUpdates] = useState(true);
+
+  // Inline Edit state
+  const [editingContactId, setEditingContactId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editRelation, setEditRelation] = useState('Parent');
+  const [editCanReceiveTripUpdates, setEditCanReceiveTripUpdates] = useState(true);
 
   // Active Trip Shares
   const [activeShares, setActiveShares] = useState<any[]>([]);
@@ -62,7 +73,9 @@ export const EmergencyContactsSection: React.FC<EmergencyContactsSectionProps> =
     setLoading(true);
     try {
       const data = await apiFetch('/emergency-contacts');
-      setContacts(data.contacts || []);
+      const nextContacts = data.contacts || [];
+      setContacts(nextContacts);
+      onContactsChange?.(nextContacts);
       setCustomAlertMessage(data.customAlertMessage || '');
     } catch (err: any) {
       console.error('Failed to load emergency contacts:', err);
@@ -141,6 +154,47 @@ export const EmergencyContactsSection: React.FC<EmergencyContactsSectionProps> =
     }
   };
 
+  const startEditContact = (contact: any) => {
+    setActionError('');
+    setActionSuccess('');
+    setEditingContactId(contact.id);
+    setEditName(contact.name || '');
+    setEditPhone(contact.phone || '');
+    setEditEmail(contact.email || '');
+    setEditRelation(contact.relation || 'Parent');
+    setEditCanReceiveTripUpdates(contact.canReceiveTripUpdates ?? true);
+  };
+
+  const cancelEditContact = () => {
+    setEditingContactId(null);
+  };
+
+  const handleUpdateContact = async (e: React.FormEvent, contactId: string) => {
+    e.preventDefault();
+    setActionError('');
+    setActionSuccess('');
+    setSavingEdit(true);
+    try {
+      await apiFetch(`/emergency-contacts/${contactId}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editName.trim(),
+          phone: editPhone.trim(),
+          email: editEmail ? editEmail.trim() : null,
+          relation: editRelation.trim(),
+          canReceiveTripUpdates: editCanReceiveTripUpdates,
+        }),
+      });
+      setEditingContactId(null);
+      setActionSuccess('Emergency contact updated successfully.');
+      fetchEmergencyContacts();
+    } catch (err: any) {
+      setActionError(err.message || 'Failed to update emergency contact');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   const handleDeleteContact = async (contactId: string) => {
     if (!confirm('Are you sure you want to remove this emergency contact?')) return;
     setActionError('');
@@ -150,6 +204,9 @@ export const EmergencyContactsSection: React.FC<EmergencyContactsSectionProps> =
       await apiFetch(`/emergency-contacts/${contactId}`, {
         method: 'DELETE',
       });
+      if (editingContactId === contactId) {
+        setEditingContactId(null);
+      }
       setActionSuccess('Emergency contact removed.');
       fetchEmergencyContacts();
     } catch (err: any) {
@@ -237,7 +294,7 @@ export const EmergencyContactsSection: React.FC<EmergencyContactsSectionProps> =
           <button
             onClick={handleManualNotify}
             disabled={notifying || contacts.length === 0}
-            className="px-6 py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 disabled:opacity-40 text-white rounded-2xl text-xs font-black shadow-lg shadow-rose-600/20 flex items-center gap-2 shrink-0 cursor-pointer transition-all"
+            className="px-5 py-2.5 bg-rose-600 hover:bg-rose-500 disabled:opacity-45 text-white rounded-xl text-xs font-bold shadow-sm flex items-center gap-2 shrink-0 cursor-pointer transition-all whitespace-nowrap"
           >
             <Send className={`w-4 h-4 ${notifying ? 'animate-bounce' : ''}`} />
             <span>{notifying ? 'Broadcasting SMS...' : 'Notify My Emergency Contacts'}</span>
@@ -260,9 +317,9 @@ export const EmergencyContactsSection: React.FC<EmergencyContactsSectionProps> =
       </div>
 
       {/* Grid: Existing Contacts & Add Contact */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left Column: Existing Contacts (7 cols) */}
-        <div className="lg:col-span-7 bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 md:p-8 shadow-sm space-y-4">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left Column: Existing Contacts (6 cols) */}
+        <div className="lg:col-span-6 bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-xs space-y-4">
           <div className="flex items-center justify-between">
             <h4 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider">
               Saved Contacts ({contacts.length} / 3)
@@ -277,87 +334,207 @@ export const EmergencyContactsSection: React.FC<EmergencyContactsSectionProps> =
           {loading ? (
             <div className="py-8 text-center text-xs text-slate-400">Loading emergency contacts...</div>
           ) : contacts.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-400 bg-gray-50 dark:bg-slate-900/50 rounded-2xl">
-              No emergency contacts added yet. Add trusted family or friends to receive instant SMS alerts.
+            <div className="py-10 px-6 text-center border border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 rounded-2xl flex flex-col items-center justify-center gap-2">
+              <div className="w-10 h-10 rounded-xl bg-rose-500/10 text-rose-600 flex items-center justify-center">
+                <UserPlus className="w-5 h-5" />
+              </div>
+              <p className="text-xs font-bold text-slate-700 dark:text-slate-200">No Trusted Contacts Saved</p>
+              <p className="text-[11px] text-slate-400 max-w-xs">
+                Add up to 3 family members or friends to receive instant SMS alerts with your live GPS link during an SOS.
+              </p>
             </div>
           ) : (
             <div className="space-y-3">
-              {contacts.map((contact, idx) => (
-                <div
-                  key={contact.id}
-                  className="p-4 rounded-2xl border border-gray-200 dark:border-slate-850 bg-gray-50/50 dark:bg-slate-900/40 flex items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-rose-500/10 text-rose-500 font-mono font-bold text-xs flex items-center justify-center shrink-0">
-                      0{idx + 1}
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-xs text-slate-900 dark:text-white">
-                          {contact.name}
-                        </span>
-                        {contact.relation && (
-                          <span className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                            {contact.relation}
+              {contacts.map((contact, idx) => {
+                const isEditing = editingContactId === contact.id;
+                return (
+                  <div
+                    key={contact.id}
+                    className="p-4 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 transition-colors"
+                  >
+                    {isEditing ? (
+                      <form onSubmit={(e) => handleUpdateContact(e, contact.id)} className="space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                            Edit Contact 0{idx + 1}
                           </span>
-                        )}
-                        {contact.isVerified ? (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                            <CheckCircle2 className="w-3 h-3" />
-                            Verified
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
-                            <AlertTriangle className="w-3 h-3" />
-                            Unverified
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2 mt-0.5">
-                        <span className="text-3xs text-slate-500 dark:text-slate-400 font-mono">
-                          {formatIndianPhone(contact.phone)}
-                        </span>
-                        {contact.email && (
-                          <span className="text-3xs text-slate-400 font-mono">
-                            • {contact.email}
-                          </span>
-                        )}
-                        {contact.canReceiveTripUpdates && (
-                          <span className="text-[9px] font-bold uppercase tracking-wider text-blue-500 bg-blue-500/10 px-1 rounded">
-                            Trip Updates
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </div>
+                          <button
+                            type="button"
+                            onClick={cancelEditContact}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 cursor-pointer"
+                            title="Cancel editing"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
 
-                  <div className="flex items-center gap-1.5">
-                    {!contact.isVerified && (
-                      <button
-                        type="button"
-                        onClick={() => handleVerifyContact(contact.id)}
-                        className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-colors cursor-pointer"
-                        title="Simulate OTP phone verification without paid SMS gateway"
-                      >
-                        Verify
-                      </button>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                              Full Name *
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={editName}
+                              onChange={(e) => setEditName(e.target.value)}
+                              className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                              Relationship
+                            </label>
+                            <select
+                              value={editRelation}
+                              onChange={(e) => setEditRelation(e.target.value)}
+                              className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                            >
+                              <option value="Parent">Parent</option>
+                              <option value="Spouse">Spouse / Partner</option>
+                              <option value="Sibling">Sibling</option>
+                              <option value="Child">Child</option>
+                              <option value="Friend">Friend / Colleague</option>
+                              <option value="Guardian">Legal Guardian</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                              Phone Number *
+                            </label>
+                            <input
+                              type="tel"
+                              required
+                              value={editPhone}
+                              onChange={(e) => setEditPhone(e.target.value)}
+                              className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                              Email (Optional)
+                            </label>
+                            <input
+                              type="email"
+                              value={editEmail}
+                              onChange={(e) => setEditEmail(e.target.value)}
+                              className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                            />
+                          </div>
+                        </div>
+
+                        <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editCanReceiveTripUpdates}
+                            onChange={(e) => setEditCanReceiveTripUpdates(e.target.checked)}
+                            className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                          />
+                          <span>Authorize emergency trip sharing links</span>
+                        </label>
+
+                        <div className="flex items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={cancelEditContact}
+                            className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={savingEdit}
+                            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-rose-600 dark:hover:bg-rose-500 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+                          >
+                            {savingEdit ? 'Updating...' : 'Save Contact'}
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-9 h-9 rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400 font-mono font-bold text-xs flex items-center justify-center shrink-0">
+                            0{idx + 1}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-xs text-slate-900 dark:text-white truncate">
+                                {contact.name}
+                              </span>
+                              {contact.relation && (
+                                <span className="px-2 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                                  {contact.relation}
+                                </span>
+                              )}
+                              {contact.isVerified ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Verified
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Unverified
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1">
+                              <span className="text-xs text-slate-600 dark:text-slate-300 font-mono">
+                                {formatIndianPhone(contact.phone)}
+                              </span>
+                              {contact.email && (
+                                <span className="text-xs text-slate-400 font-mono truncate">
+                                  • {contact.email}
+                                </span>
+                              )}
+                              {contact.canReceiveTripUpdates && (
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 bg-blue-500/10 px-1.5 py-0.5 rounded">
+                                  Trip Updates
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                          {!contact.isVerified && (
+                            <button
+                              type="button"
+                              onClick={() => handleVerifyContact(contact.id)}
+                              className="px-2.5 py-1.5 text-[11px] font-semibold rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-colors cursor-pointer"
+                              title="Simulate OTP phone verification without paid SMS gateway"
+                            >
+                              Verify
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => startEditContact(contact)}
+                            className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                            title="Edit Contact"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteContact(contact.id)}
+                            className="p-2 rounded-xl text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
+                            title="Remove Contact"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
                     )}
-                    <button
-                      onClick={() => handleDeleteContact(contact.id)}
-                      className="p-2 rounded-xl text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors cursor-pointer"
-                      title="Remove Contact"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
 
         {/* Right Column: Add Contact Form (5 cols) */}
-        <div className="lg:col-span-5 bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 md:p-8 shadow-sm space-y-4">
+        <div className="lg:col-span-6 bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-xs space-y-4">
           <h4 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
             <UserPlus className="w-4 h-4 text-rose-500" />
             Add Trusted Contact
@@ -500,11 +677,10 @@ export const EmergencyContactsSection: React.FC<EmergencyContactsSectionProps> =
                     <span className="font-bold text-xs text-slate-900 dark:text-white">
                       Recipient: {share.recipientName}
                     </span>
-                    <span className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded font-bold ${
-                      share.status === 'ACTIVE'
+                    <span className={`text-[10px] font-mono uppercase px-2 py-0.5 rounded font-bold ${share.status === 'ACTIVE'
                         ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
                         : 'bg-slate-500/10 text-slate-500'
-                    }`}>
+                      }`}>
                       {share.status}
                     </span>
                     {share.allowLiveLocation && (

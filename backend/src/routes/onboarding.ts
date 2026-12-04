@@ -105,7 +105,7 @@ router.post('/hospital/apply', authenticate, async (req: AuthRequest, res) => {
       message: `Your application for ${hospitalName} has been submitted for Super-Admin review. Reference: ${application.id.slice(0, 8)}`,
       type: 'ONBOARDING_SUBMITTED',
       priority: 'NORMAL',
-    }).catch(() => {});
+    }).catch(() => { });
 
     // Audit log
     await db.activityLog.create({
@@ -243,7 +243,7 @@ router.post('/operator/apply', authenticate, async (req: AuthRequest, res) => {
       message: `Your application for ${operatorName} has been received and queued for Super-Admin review.`,
       type: 'ONBOARDING_SUBMITTED',
       priority: 'NORMAL',
-    }).catch(() => {});
+    }).catch(() => { });
 
     await db.activityLog.create({
       data: {
@@ -374,7 +374,7 @@ router.post('/driver/apply', authenticate, async (req: AuthRequest, res) => {
       message: 'Your driving credentials and organization affiliation have been submitted for operations review.',
       type: 'DRIVER_APPLICATION_SUBMITTED',
       priority: 'NORMAL',
-    }).catch(() => {});
+    }).catch(() => { });
 
     return res.status(201).json({
       status: 'success',
@@ -591,7 +591,7 @@ router.post('/admin/hospitals/:id/review', async (req: AuthRequest, res) => {
           : `Your onboarding application has been marked: ${decision}. Notes: ${reviewerNotes || 'Please review requirements.'}`,
       type: 'ONBOARDING_STATUS_CHANGED',
       priority: decision === 'APPROVED' ? 'HIGH' : 'NORMAL',
-    }).catch(() => {});
+    }).catch(() => { });
 
     return res.json({
       status: 'success',
@@ -775,7 +775,9 @@ router.post('/admin/drivers/:id/review', async (req: AuthRequest, res) => {
   }
 
   try {
-    const app = await db.driverVerificationApplication.findUnique({ where: { id } });
+    const app =
+      (await db.driverVerificationApplication.findUnique({ where: { id } })) ||
+      (await db.driverVerificationApplication.findFirst({ where: { driverUserId: id } }));
     if (!app) return res.status(404).json({ status: 'fail', message: 'Application not found' });
 
     if (app.driverUserId === reviewer.id) {
@@ -824,7 +826,7 @@ router.post('/admin/drivers/:id/review', async (req: AuthRequest, res) => {
     }
 
     const updatedApp = await db.driverVerificationApplication.update({
-      where: { id },
+      where: { id: app.id },
       data: {
         status: decision,
         reviewerId: reviewer.id,
@@ -1149,6 +1151,154 @@ router.get('/admin/dispatch-eligibility/inspect/:ambulanceId', async (req: AuthR
     });
   } catch (error: any) {
     return res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// -------------------------------------------------------------
+// 7. DRIVER REGISTRATION ORGANIZATION DIRECTORY & KYC DOCUMENTS
+// -------------------------------------------------------------
+
+/**
+ * GET /api/v1/onboarding/organizations
+ * Returns verified/active hospitals and private operators for driver registration selection.
+ */
+router.get('/organizations', async (_req, res) => {
+  try {
+    const [hospitals, operators] = await Promise.all([
+      db.hospital.findMany({
+        where: { verificationState: VerificationState.VERIFIED, isDemo: false },
+        select: { id: true, name: true, city: true, address: true },
+        orderBy: { name: 'asc' },
+      }),
+      db.ambulanceOperator.findMany({
+        where: { verificationState: VerificationState.VERIFIED, isDemo: false },
+        select: { id: true, name: true, city: true },
+        orderBy: { name: 'asc' },
+      }),
+    ]);
+
+    return res.json({
+      status: 'success',
+      hospitals,
+      operators,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ status: 'error', message: error.message || 'Failed to load organizations.' });
+  }
+});
+
+/**
+ * PUT /api/v1/onboarding/driver/documents
+ * Allows an authenticated DRIVER to upload/update KYC documents (Driving Licence,
+ * Government Identity, Vehicle RC, Insurance, Fitness Certificate, and proposed vehicle specs).
+ */
+router.put('/driver/documents', authenticate, authorize([Role.DRIVER]), async (req: AuthRequest, res) => {
+  if (!req.user) return res.status(401).json({ status: 'fail', message: 'Unauthorized' });
+
+  const {
+    licenseDoc,
+    identityDoc,
+    registrationDoc,
+    insuranceDoc,
+    fitnessDoc,
+    vehicleDetails,
+    badgeNumber,
+  } = req.body;
+
+  try {
+    const [existingProfile, existingAmb, userRec] = await Promise.all([
+      db.driverProfile.findUnique({ where: { userId: req.user.id } }),
+      db.ambulance.findFirst({ where: { driverId: req.user.id } }),
+      db.user.findUnique({ where: { id: req.user.id } }),
+    ]);
+
+    if (!existingProfile) {
+      return res.status(404).json({ status: 'fail', message: 'Driver profile not found.' });
+    }
+
+    const coreLicenseChanged =
+      (licenseDoc !== undefined && licenseDoc !== existingAmb?.licenseDoc) ||
+      (registrationDoc !== undefined && registrationDoc !== existingAmb?.registrationDoc);
+
+    const updatedProfile = coreLicenseChanged
+      ? await db.driverProfile.update({
+        where: { userId: req.user.id },
+        data: {
+          verificationState: VerificationState.PENDING_REVIEW,
+          isDispatchEligible: false,
+        },
+      })
+      : existingProfile;
+
+    if (existingAmb && (licenseDoc !== undefined || registrationDoc !== undefined)) {
+      await db.ambulance.update({
+        where: { id: existingAmb.id },
+        data: {
+          ...(licenseDoc !== undefined ? { licenseDoc } : {}),
+          ...(registrationDoc !== undefined ? { registrationDoc } : {}),
+          ...(coreLicenseChanged ? { verificationState: VerificationState.PENDING_REVIEW, verificationStatus: 'PENDING' } : {}),
+        },
+      });
+    }
+
+    const latestApp = await db.driverVerificationApplication.findFirst({
+      where: { driverUserId: req.user.id },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const existingDocs =
+      latestApp?.documents && typeof latestApp.documents === 'object' && !Array.isArray(latestApp.documents)
+        ? (latestApp.documents as Record<string, any>)
+        : {};
+
+    const mergedDocs: Record<string, any> = {
+      ...existingDocs,
+      ...(licenseDoc !== undefined ? { licenseDoc } : {}),
+      ...(identityDoc !== undefined ? { identityDoc } : {}),
+      ...(registrationDoc !== undefined ? { registrationDoc } : {}),
+      ...(insuranceDoc !== undefined ? { insuranceDoc } : {}),
+      ...(fitnessDoc !== undefined ? { fitnessDoc } : {}),
+      ...(vehicleDetails !== undefined ? { vehicleDetails } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    let application;
+    if (latestApp) {
+      application = await db.driverVerificationApplication.update({
+        where: { id: latestApp.id },
+        data: {
+          documents: mergedDocs,
+          ...(badgeNumber !== undefined ? { badgeNumber: badgeNumber ? String(badgeNumber).trim() : null } : {}),
+          ...(latestApp.status === 'REJECTED' || coreLicenseChanged ? { status: 'SUBMITTED' } : {}),
+        },
+      });
+    } else {
+      application = await db.driverVerificationApplication.create({
+        data: {
+          driverUserId: req.user.id,
+          fullName: userRec?.name || req.user.name,
+          phone: userRec?.phone || '',
+          licenseNumber: existingProfile.licenseNumber,
+          licenseExpiry: existingProfile.licenseExpiry || new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+          badgeNumber: badgeNumber ? String(badgeNumber).trim() : null,
+          organizationType: existingProfile.organizationType || 'INDEPENDENT',
+          organizationId: existingProfile.hospitalId || existingProfile.operatorId || 'INDEPENDENT',
+          documents: mergedDocs,
+          status: 'SUBMITTED',
+        },
+      });
+    }
+
+    return res.json({
+      status: 'success',
+      message: coreLicenseChanged
+        ? 'Compliance documents saved and queued for verification review.'
+        : 'Verification documents updated successfully.',
+      driverProfile: updatedProfile,
+      application,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ status: 'error', message: error.message || 'Failed to save driver documents.' });
   }
 });
 

@@ -1,5 +1,5 @@
 import { Server, Socket } from 'socket.io';
-import { RequestStatus, TripType, AmbulanceType, Role } from '@prisma/client';
+import { RequestStatus, TripType, AmbulanceType, Role, DispatchAttemptStatus, TripLifecycleStatus } from '@prisma/client';
 import * as jwt from 'jsonwebtoken';
 import prisma from './db';
 import { sendEmergencyAlertToContacts } from './utils/smsService';
@@ -42,6 +42,76 @@ interface DispatchQueue {
 }
 const dispatchQueues = new Map<string, DispatchQueue>();
 
+const ALLOWED_SOCKET_DRIVER_STATUSES = new Set<string>([
+  RequestStatus.ACCEPTED,
+  RequestStatus.ARRIVING,
+  RequestStatus.AMBULANCE_ARRIVING,
+  RequestStatus.PATIENT_PICKED_UP,
+  RequestStatus.IN_TRANSIT,
+  RequestStatus.AT_HOSPITAL,
+  RequestStatus.AT_DESTINATION,
+  RequestStatus.COMPLETED,
+  RequestStatus.REJECTED,
+]);
+
+const TERMINAL_REQUEST_STATUSES = new Set<string>([
+  RequestStatus.COMPLETED,
+  RequestStatus.CANCELLED,
+  RequestStatus.REJECTED,
+  RequestStatus.NO_ELIGIBLE_AMBULANCE,
+  RequestStatus.FAILED,
+]);
+
+function sanitizePatientForParticipant(patient: any) {
+  if (!patient) return null;
+  const pp = patient.patientProfile;
+  const canShareMedical = Boolean(pp && pp.consentEmergencySharing !== false);
+  return {
+    id: patient.id,
+    name: patient.name,
+    phone: patient.phone,
+    patientProfile: canShareMedical
+      ? {
+          bloodGroup: pp.bloodGroup || null,
+          allergies: pp.allergies || null,
+          medicalConditions: pp.medicalConditions || null,
+          medicalNotes: pp.medicalNotes || null,
+          consentEmergencySharing: pp.consentEmergencySharing !== false,
+        }
+      : null,
+  };
+}
+
+function sanitizeRequestForSocket(req: any) {
+  if (!req) return null;
+  return {
+    ...req,
+    ...(req.patient ? { patient: sanitizePatientForParticipant(req.patient) } : {}),
+  };
+}
+
+async function verifyActiveDriverUser(authUser: any) {
+  if (!authUser || !authUser.id) {
+    return { ok: false as const, code: 'UNAUTHORIZED', message: 'Unauthorized: Authentication required' };
+  }
+  if (authUser.role !== Role.DRIVER) {
+    return {
+      ok: false as const,
+      code: 'FORBIDDEN_ROLE',
+      message: 'Forbidden: Only authenticated ambulance drivers can perform this action',
+    };
+  }
+  const driverUser = await prisma.user.findUnique({ where: { id: authUser.id } });
+  if (!driverUser || normalizeRole(driverUser.role) !== Role.DRIVER || !driverUser.isActive || driverUser.isSuspended) {
+    return {
+      ok: false as const,
+      code: 'FORBIDDEN_DRIVER_STATUS',
+      message: 'Forbidden: Driver account is inactive, suspended, or unauthorized',
+    };
+  }
+  return { ok: true as const, driverId: driverUser.id, driverUser };
+}
+
 let ioInstance: Server | null = null;
 
 export function getIO(): Server | null {
@@ -55,7 +125,6 @@ export function broadcastToHospital(hospitalIdOrAdminId: string, event: string, 
     ioInstance.to(socketId).emit(event, data);
   }
   ioInstance.to(`hospital:${hospitalIdOrAdminId}`).emit(event, data);
-  ioInstance.to('hospital_room').emit(event, data);
 }
 
 export function broadcastToOperator(operatorId: string, event: string, data: any) {
@@ -100,6 +169,65 @@ export function broadcastToCity(city: string, event: string, data: any) {
   if (!ioInstance || !city) return;
   const normalizedCity = city.trim().toLowerCase();
   ioInstance.to(`city:${normalizedCity}`).emit(event, data);
+}
+
+export function broadcastToHospitalScoped(hospitalId: string, event: string, data: any) {
+  if (!ioInstance || !hospitalId) return;
+  ioInstance.to(`hospital:${hospitalId}`).emit(event, data);
+}
+
+export type CanonicalEmergencyRealtimeEvent =
+  | 'emergency_created'
+  | 'driver_notified'
+  | 'driver_accepted'
+  | 'driver_rejected'
+  | 'driver_assigned'
+  | 'driver_location_updated'
+  | 'patient_picked_up'
+  | 'hospital_notified'
+  | 'hospital_acknowledged'
+  | 'hospital_rejected'
+  | 'emergency_completed'
+  | 'emergency_cancelled';
+
+export interface EmergencyEventTargets {
+  patientId?: string | null;
+  driverId?: string | null;
+  hospitalId?: string | null;
+  operatorId?: string | null;
+  requestId?: string | null;
+}
+
+export function emitEmergencyEvent(
+  eventName: CanonicalEmergencyRealtimeEvent,
+  targets: EmergencyEventTargets,
+  payload: Record<string, any>
+) {
+  if (!ioInstance) return;
+  const enriched = {
+    event: eventName,
+    requestId: targets.requestId || payload.requestId || null,
+    timestamp: new Date().toISOString(),
+    ...payload,
+  };
+
+  if (targets.patientId) {
+    ioInstance.to(`patient:${targets.patientId}`).emit(eventName, enriched);
+    const pSock = patientSockets.get(targets.patientId);
+    if (pSock) ioInstance.to(pSock).emit(eventName, enriched);
+  }
+  if (targets.driverId) {
+    ioInstance.to(`driver:${targets.driverId}`).emit(eventName, enriched);
+    const dSock = driverSockets.get(targets.driverId);
+    if (dSock) ioInstance.to(dSock).emit(eventName, enriched);
+  }
+  if (targets.hospitalId) {
+    ioInstance.to(`hospital:${targets.hospitalId}`).emit(eventName, enriched);
+  }
+  if (targets.operatorId) {
+    ioInstance.to(`operator:${targets.operatorId}`).emit(eventName, enriched);
+  }
+  ioInstance.to('super_admin_room').to('telemetry_room').emit(eventName, enriched);
 }
 
 export function broadcastToServiceArea(serviceAreaId: string, event: string, data: any) {
@@ -166,7 +294,7 @@ export function setupSocketHandlers(io: Server) {
           if (JWT_SECRET) {
             try {
               const decoded = jwt.verify(token, JWT_SECRET) as any;
-              if (decoded && decoded.id) {
+              if (decoded && decoded.id && decoded.type !== 'refresh') {
                 const user = await prisma.user.findUnique({ where: { id: decoded.id } });
                 if (user && user.isActive && !user.isSuspended) {
                   (socket as any).user = {
@@ -254,9 +382,13 @@ export function setupSocketHandlers(io: Server) {
       }
     }
 
-    // Register Patient (Strict authentication & ownership check)
+    // Register Patient (Strict authentication, role & ownership check)
     socket.on('patient:register', (patientId: string) => {
-      if (!authUser || (authUser.id !== patientId && authUser.role !== Role.SUPER_ADMIN)) {
+      if (
+        !authUser ||
+        (authUser.role !== Role.PATIENT && authUser.role !== Role.SUPER_ADMIN) ||
+        (authUser.id !== patientId && authUser.role !== Role.SUPER_ADMIN)
+      ) {
         socket.emit('error:unauthorized', { message: 'Unauthorized: Cannot subscribe to another patient emergency stream' });
         return;
       }
@@ -265,9 +397,13 @@ export function setupSocketHandlers(io: Server) {
       console.log(`Registered Patient: ${patientId} on socket ${socket.id}`);
     });
 
-    // Register Driver (Strict authentication & ownership check)
+    // Register Driver (Strict authentication, role & ownership check)
     socket.on('driver:register', (driverId: string) => {
-      if (!authUser || (authUser.id !== driverId && authUser.role !== Role.SUPER_ADMIN)) {
+      if (
+        !authUser ||
+        (authUser.role !== Role.DRIVER && authUser.role !== Role.SUPER_ADMIN) ||
+        (authUser.id !== driverId && authUser.role !== Role.SUPER_ADMIN)
+      ) {
         socket.emit('error:unauthorized', { message: 'Unauthorized: Cannot register for another driver dispatch stream' });
         return;
       }
@@ -336,7 +472,7 @@ export function setupSocketHandlers(io: Server) {
               isAuthorized = true;
             }
           }
-          if (authUser.id === doctorId || (authUser.name && doctor.name && authUser.name.toLowerCase() === doctor.name.toLowerCase())) {
+          if (doctor.userId === authUser.id || authUser.id === doctorId) {
             isAuthorized = true;
           }
         }
@@ -447,23 +583,41 @@ export function setupSocketHandlers(io: Server) {
 
     // Handle SOS and standard dispatches
     socket.on('sos:trigger', async (data: {
-      patientId: string;
+      patientId?: string;
       lat: number;
       lng: number;
+      accuracy?: number;
       tripType: 'SOS' | 'STANDARD';
       ambulanceType?: string;
+      category?: string;
       hospitalId?: string;
+      pickupAddress?: string;
+      idempotencyKey?: string;
       isDemo?: boolean;
       isSimulated?: boolean;
     }) => {
-      const { patientId, lat, lng, tripType, ambulanceType, hospitalId } = data;
-      console.log(`SOS/Standard Triggered by ${patientId} at (${lat}, ${lng})`);
+      const payloadData = (data || {}) as any;
+      const { lat, lng, accuracy, tripType, ambulanceType, category, hospitalId, pickupAddress, idempotencyKey } = payloadData;
 
       try {
-        if (authUser && authUser.id !== patientId && authUser.role !== Role.SUPER_ADMIN) {
+        if (!authUser || !authUser.id) {
+          socket.emit('sos:error', { message: 'Unauthorized: Authentication required' });
+          return;
+        }
+        if (authUser.role !== Role.PATIENT) {
+          socket.emit('sos:error', { message: 'Forbidden: Only patient accounts can initiate emergency SOS requests' });
+          return;
+        }
+        if (
+          payloadData.patientId &&
+          String(payloadData.patientId) !== String(authUser.id)
+        ) {
           socket.emit('sos:error', { message: 'Unauthorized: Cannot trigger emergency for another patient' });
           return;
         }
+
+        const patientId = authUser.id;
+        console.log(`SOS/Standard Triggered by ${patientId} at (${lat}, ${lng})`);
 
         // Fetch patient details and medical profile
         const patient = await prisma.user.findUnique({
@@ -471,8 +625,8 @@ export function setupSocketHandlers(io: Server) {
           include: { patientProfile: true, emergencyContacts: true },
         });
 
-        if (!patient) {
-          socket.emit('sos:error', { message: 'Patient account not found' });
+        if (!patient || !patient.isActive || patient.isSuspended) {
+          socket.emit('sos:error', { message: 'Patient account not found or inactive' });
           return;
         }
 
@@ -480,6 +634,22 @@ export function setupSocketHandlers(io: Server) {
         if (isNaN(lat) || isNaN(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
           socket.emit('sos:error', { message: 'Invalid GPS coordinates provided' });
           return;
+        }
+
+        // Idempotency key check
+        if (idempotencyKey) {
+          const existingByKey = await prisma.emergencyRequest.findFirst({
+            where: { idempotencyKey },
+            include: { patient: { include: { patientProfile: true } }, hospital: true },
+          });
+          if (existingByKey) {
+            socket.emit('sos:initiated', {
+              request: existingByKey,
+              hospital: existingByKey.hospital,
+              isIdempotentReplay: true,
+            });
+            return;
+          }
         }
 
         // Check for existing active emergency request (Idempotency & Double-tap protection)
@@ -514,38 +684,59 @@ export function setupSocketHandlers(io: Server) {
           return;
         }
 
-        // 2. Find target hospital without artificial location mutation
+        const isDemoMode = Boolean(data.isDemo || data.isSimulated);
+        const dispatchMod = await import('./services/dispatchEngine');
+
+        if (!isDemoMode) {
+          const areaCheck = await dispatchMod.checkServiceArea(lat, lng);
+          if (!areaCheck.inArea) {
+            socket.emit('sos:error', {
+              message: `Requested location is outside active service areas (${areaCheck.serviceArea?.city || 'Nagpur'}). Please dial 112 immediately.`,
+              code: 'OUTSIDE_SERVICE_AREA',
+            });
+            return;
+          }
+        }
+
+        // 2. Resolve preferred/nearest hospital if specified
         let targetHospital = null;
         let minHospitalDist = 0;
 
-        if (data.hospitalId) {
-          targetHospital = await prisma.hospital.findUnique({
-            where: { id: data.hospitalId },
-          });
+        if (hospitalId) {
+          targetHospital = await prisma.hospital.findUnique({ where: { id: hospitalId } });
           if (targetHospital) {
             minHospitalDist = getDistance(lat, lng, targetHospital.lat, targetHospital.lng);
           }
         }
 
         if (!targetHospital) {
-          const allHospitals = await prisma.hospital.findMany();
-          if (allHospitals.length > 0) {
-            let closestHospital = allHospitals[0];
+          const allHospitals = await prisma.hospital.findMany({ where: { isDemo: isDemoMode } });
+          const hospitalPool = allHospitals.length > 0 ? allHospitals : (isDemoMode ? [] : await prisma.hospital.findMany());
+          if (hospitalPool.length > 0) {
+            let closestHospital = hospitalPool[0];
             minHospitalDist = getDistance(lat, lng, closestHospital.lat, closestHospital.lng);
-
-            for (let i = 1; i < allHospitals.length; i++) {
-              const dist = getDistance(lat, lng, allHospitals[i].lat, allHospitals[i].lng);
+            for (let i = 1; i < hospitalPool.length; i++) {
+              const dist = getDistance(lat, lng, hospitalPool[i].lat, hospitalPool[i].lng);
               if (dist < minHospitalDist) {
                 minHospitalDist = dist;
-                closestHospital = allHospitals[i];
+                closestHospital = hospitalPool[i];
               }
             }
             targetHospital = closestHospital;
           }
         }
 
-        // Haversine straight-line distance estimate (clearly identified, never fabricated road ETA)
-        const etaMinutes = minHospitalDist > 0 ? Math.max(3, Math.round(minHospitalDist * 2.0 + 2)) : 5;
+        const etaMinutes = minHospitalDist > 0 ? Math.max(3, Math.round(minHospitalDist * 2.0 + 2)) : null;
+
+        // Determine ambulance type
+        let ambType: AmbulanceType = AmbulanceType.BASIC_LIFE_SUPPORT;
+        if (ambulanceType === 'ADVANCED_LIFE_SUPPORT' || category === 'CARDIAC' || category === 'TRAUMA') {
+          ambType = AmbulanceType.ADVANCED_LIFE_SUPPORT;
+        } else if (ambulanceType === 'OXYGEN_SUPPORT' || category === 'RESPIRATORY') {
+          ambType = AmbulanceType.OXYGEN_SUPPORT;
+        } else if (ambulanceType && Object.values(AmbulanceType).includes(ambulanceType as AmbulanceType)) {
+          ambType = ambulanceType as AmbulanceType;
+        }
 
         // 3. Create the EmergencyRequest in database
         const emergencyRequest = await prisma.emergencyRequest.create({
@@ -554,9 +745,15 @@ export function setupSocketHandlers(io: Server) {
             hospitalId: targetHospital?.id || null,
             pickupLat: lat,
             pickupLng: lng,
-            status: RequestStatus.PENDING,
-            tripType: tripType as TripType,
+            pickupAccuracyMeters: accuracy !== undefined && !isNaN(Number(accuracy)) && Number(accuracy) >= 0 ? Number(accuracy) : null,
+            pickupAddress: pickupAddress || null,
+            idempotencyKey: idempotencyKey || null,
+            status: isDemoMode ? RequestStatus.PENDING : RequestStatus.SEARCHING,
+            tripType: (tripType || 'SOS') as TripType,
+            category: category || 'GENERAL',
+            requiredAmbulanceType: ambType,
             etaMinutes,
+            isDemo: isDemoMode,
           },
           include: {
             patient: {
@@ -568,34 +765,135 @@ export function setupSocketHandlers(io: Server) {
           },
         });
 
-        // 4. Send response to patient
+        await prisma.emergencyEvent.create({
+          data: {
+            requestId: emergencyRequest.id,
+            eventType: 'SOS_CREATED',
+            actorId: patientId,
+            actorRole: authUser?.role || 'PATIENT',
+            previousState: null,
+            newState: emergencyRequest.status,
+            metadata: JSON.stringify({
+              pickupLat: lat,
+              pickupLng: lng,
+              accuracy,
+              category: category || 'GENERAL',
+              source: 'SOCKET',
+              isDemo: isDemoMode,
+            }),
+            isDemo: isDemoMode,
+          },
+        }).catch(() => {});
+
+        // 4. Send response to patient & emit canonical emergency_created
         socket.emit('sos:initiated', {
           request: emergencyRequest,
           hospital: targetHospital,
         });
+        emitEmergencyEvent(
+          'emergency_created',
+          {
+            patientId,
+            hospitalId: targetHospital?.id || null,
+            requestId: emergencyRequest.id,
+          },
+          {
+            requestId: emergencyRequest.id,
+            status: emergencyRequest.status,
+            pickupLat: lat,
+            pickupLng: lng,
+            pickupAccuracyMeters: emergencyRequest.pickupAccuracyMeters,
+            category: emergencyRequest.category,
+            isDemo: isDemoMode,
+          }
+        );
 
-        // 4b. Dispatch Emergency SMS alert to patient's emergency contacts
-        if (patient.emergencyContacts && patient.emergencyContacts.length > 0) {
+        // 4b. Dispatch Emergency SMS alert to patient's emergency contacts (real emergencies only)
+        if (!isDemoMode && patient.emergencyContacts && patient.emergencyContacts.length > 0) {
           sendEmergencyAlertToContacts(
-            patient.emergencyContacts.map((c) => ({ name: c.name, phone: c.phone })),
+            patient.emergencyContacts.map((c: any) => ({ name: c.name, phone: c.phone })),
             patient.name,
             patient.patientProfile?.customAlertMessage,
             { lat, lng }
           ).catch((err) => console.error('[SMS SOS Dispatch Error]', err));
         }
 
+        // 5. Real production dispatch via DispatchEngine (9-point eligibility + DispatchAttempt)
+        if (!isDemoMode) {
+          const { rankedCandidates } = await dispatchMod.discoverAndRankCandidates({
+            id: emergencyRequest.id,
+            pickupLat: lat,
+            pickupLng: lng,
+            requiredAmbulanceType: ambType,
+            isDemo: false,
+          });
+
+          if (rankedCandidates.length > 0) {
+            const topCandidate = rankedCandidates[0];
+            await dispatchMod.dispatchOfferToCandidate(emergencyRequest.id, topCandidate, 45);
+          } else {
+            await prisma.emergencyRequest.update({
+              where: { id: emergencyRequest.id },
+              data: { status: RequestStatus.NO_ELIGIBLE_AMBULANCE },
+            });
+            await prisma.emergencyEvent.create({
+              data: {
+                requestId: emergencyRequest.id,
+                eventType: 'NO_ELIGIBLE_AMBULANCE',
+                actorId: 'DISPATCH_ENGINE',
+                actorRole: 'SYSTEM',
+                previousState: RequestStatus.SEARCHING,
+                newState: RequestStatus.NO_ELIGIBLE_AMBULANCE,
+                metadata: JSON.stringify({ reason: 'No eligible ambulance units available' }),
+                isDemo: false,
+              },
+            }).catch(() => {});
+
+            const patientSocketId = patientSockets.get(patientId);
+            if (patientSocketId) {
+              io.to(patientSocketId).emit('sos:no_ambulance', {
+                requestId: emergencyRequest.id,
+                message: 'No active LifeLink ambulances are currently available within dispatch range. Please dial 112 directly.',
+                officialEmergencyNumber: '112',
+              });
+            }
+          }
+
+          if (targetHospital) {
+            io.to(`hospital:${targetHospital.id}`).emit('hospital:new_emergency', {
+              request: sanitizeRequestForSocket(emergencyRequest),
+              patientProfile: patient.patientProfile?.consentEmergencySharing !== false ? patient.patientProfile : null,
+              patientName: patient.name,
+              patientPhone: patient.phone,
+            });
+          }
+          io.to('telemetry_room').emit('telemetry:update');
+          return;
+        }
+
         // 5. Send dispatch to the closest available candidate first (Sequential Dispatch)
+        // Strictly minimize pre-acceptance patient/medical details until a driver accepts the offer.
         const payloadForDrivers = {
+          id: emergencyRequest.id,
           requestId: emergencyRequest.id,
           pickupLat: lat,
           pickupLng: lng,
+          pickupAddress: emergencyRequest.pickupAddress,
           tripType: emergencyRequest.tripType,
+          emergencyType: emergencyRequest.category || emergencyRequest.tripType || 'Emergency SOS',
+          createdAt: emergencyRequest.createdAt,
           patientName: patient.name,
-          patientPhone: patient.phone,
-          bloodGroup: patient.patientProfile?.bloodGroup || 'Unknown',
-          medicalNotes: patient.patientProfile?.medicalNotes || 'None',
-          allergies: patient.patientProfile?.allergies || 'None',
+          hospitalId: targetHospital?.id || null,
           hospitalName: targetHospital?.name || 'Local Emergency Center',
+          hospital: targetHospital
+            ? {
+                id: targetHospital.id,
+                name: targetHospital.name,
+                address: targetHospital.address,
+                lat: targetHospital.lat,
+                lng: targetHospital.lng,
+              }
+            : null,
           distanceKm: parseFloat(minHospitalDist.toFixed(2)),
         };
 
@@ -605,9 +903,13 @@ export function setupSocketHandlers(io: Server) {
           include: { driver: true },
         });
 
-        // Sort available nearby drivers by distance
+        // Sort available nearby drivers by distance (excluding inactive/suspended/out-of-service)
         const sortedNearbyDrivers = allAvailableAmbulances
-          .filter((amb: any) => !ambulanceType || amb.ambulanceType === ambulanceType)
+          .filter((amb: any) =>
+            (!ambulanceType || amb.ambulanceType === ambulanceType) &&
+            amb.maintenanceStatus !== 'OUT_OF_SERVICE' &&
+            (!amb.driver || (amb.driver.isActive && !amb.driver.isSuspended))
+          )
           .map((amb: any) => {
             const dist = getDistance(lat, lng, amb.currentLat, amb.currentLng);
             return { amb, dist };
@@ -620,8 +922,7 @@ export function setupSocketHandlers(io: Server) {
 
         if (candidateDriverIds.length > 0) {
           const firstDriverId = candidateDriverIds[0];
-          const firstDriverSocketId = driverSockets.get(firstDriverId);
-          
+
           dispatchQueues.set(emergencyRequest.id, {
             requestId: emergencyRequest.id,
             candidates: candidateDriverIds,
@@ -629,102 +930,26 @@ export function setupSocketHandlers(io: Server) {
             payload: payloadForDrivers
           });
 
-          if (firstDriverSocketId) {
-            console.log(`SOS Dispatching: Request ${emergencyRequest.id} sent to first candidate driver ${firstDriverId}`);
-            io.to(firstDriverSocketId).emit('request:new', payloadForDrivers);
-          }
-
-          if (data.isDemo || (data as any).isSimulated) {
-            // Safe Isolated Simulation Lifecycle for Demonstrations
-            setTimeout(async () => {
-              try {
-                const currentReq = await prisma.emergencyRequest.findUnique({ where: { id: emergencyRequest.id } });
-                if (currentReq && currentReq.status === RequestStatus.PENDING) {
-                  const updated = await prisma.emergencyRequest.update({
-                    where: { id: emergencyRequest.id },
-                    data: {
-                      status: RequestStatus.ACCEPTED,
-                      driverId: firstDriverId,
-                      ambulanceId: sortedNearbyDrivers[0]?.amb?.id || 'amb-gmch-als-1',
-                      isDemo: true,
-                    },
-                    include: {
-                      driver: { select: { id: true, name: true, phone: true } },
-                      ambulance: true,
-                      hospital: true,
-                    },
-                  });
-
-                  const patientSocketId = patientSockets.get(patientId);
-                  if (patientSocketId) {
-                    io.to(patientSocketId).emit('request:accepted', {
-                      request: updated,
-                      lat: updated.ambulance?.currentLat || (lat + 0.005),
-                      lng: updated.ambulance?.currentLng || (lng + 0.005),
-                      isDemo: true,
-                      disclaimer: 'SIMULATED DEMO: This is an isolated testing simulation.',
-                    });
-                  }
-                }
-              } catch (simErr) {
-                console.error('Demo simulation error:', simErr);
-              }
-            }, 2500);
-          }
+          console.log(`SOS Dispatching: Request ${emergencyRequest.id} sent to first candidate driver ${firstDriverId}`);
+          io.to(`driver:${firstDriverId}`).emit('request:new', payloadForDrivers);
         } else {
           console.log(`No available ambulance drivers within range for SOS request ${emergencyRequest.id}`);
-          if (data.isDemo || (data as any).isSimulated) {
-            // In demo mode with no drivers, assign the demo ambulance
-            setTimeout(async () => {
-              try {
-                const updated = await prisma.emergencyRequest.update({
-                  where: { id: emergencyRequest.id },
-                  data: {
-                    status: RequestStatus.ACCEPTED,
-                    driverId: 'user-driver-anil-dev',
-                    ambulanceId: 'amb-gmch-als-1',
-                    isDemo: true,
-                  },
-                  include: {
-                    driver: { select: { id: true, name: true, phone: true } },
-                    ambulance: true,
-                    hospital: true,
-                  },
-                });
-
-                const patientSocketId = patientSockets.get(patientId);
-                if (patientSocketId) {
-                  io.to(patientSocketId).emit('request:accepted', {
-                    request: updated,
-                    lat: 21.1465,
-                    lng: 79.0888,
-                    isDemo: true,
-                    disclaimer: 'SIMULATED DEMO: Demonstration ambulance dispatch activated.',
-                  });
-                }
-              } catch (simErr) {
-                console.error('Demo simulation error:', simErr);
-              }
-            }, 2500);
-          } else {
-            const patientSocketId = patientSockets.get(patientId);
-            if (patientSocketId) {
-              io.to(patientSocketId).emit('sos:no_ambulance', {
-                requestId: emergencyRequest.id,
-                message: 'No active LifeLink ambulances are currently available within dispatch range. Please dial 112 directly.',
-                officialEmergencyNumber: '112',
-              });
-            }
-          }
+          io.to(`patient:${patientId}`).emit('sos:no_ambulance', {
+            requestId: emergencyRequest.id,
+            message: 'No active LifeLink ambulances are currently available within dispatch range. Please dial 112 directly.',
+            officialEmergencyNumber: '112',
+          });
         }
 
-        // 6. Broadcast to the assigned hospital ER board
-        io.to('hospital_room').emit('hospital:new_emergency', {
-          request: emergencyRequest,
-          patientProfile: patient.patientProfile,
-          patientName: patient.name,
-          patientPhone: patient.phone,
-        });
+        // 6. Broadcast strictly to the assigned hospital ER board (never global hospital_room)
+        if (targetHospital) {
+          io.to(`hospital:${targetHospital.id}`).emit('hospital:new_emergency', {
+            request: sanitizeRequestForSocket(emergencyRequest),
+            patientProfile: patient.patientProfile?.consentEmergencySharing !== false ? patient.patientProfile : null,
+            patientName: patient.name,
+            patientPhone: patient.phone,
+          });
+        }
 
         // 7. Update Super Admin telemetry
         io.to('telemetry_room').emit('telemetry:update');
@@ -735,299 +960,757 @@ export function setupSocketHandlers(io: Server) {
       }
     });
 
-    // Driver Slide to Accept Emergency Request
-    socket.on('request:accept', async (data: { requestId: string; driverId: string }) => {
-      const { requestId, driverId } = data;
-      console.log(`Driver ${driverId} attempting to accept request ${requestId}`);
-
+    // Driver Slide to Accept Emergency Request (Authenticated, Offered Driver, Concurrency-Safe)
+    socket.on('request:accept', async (data: { requestId?: string; attemptId?: string; driverId?: string } | null) => {
       try {
-        if (authUser && authUser.id !== driverId && authUser.role !== Role.SUPER_ADMIN) {
-          socket.emit('request:accept_error', { message: 'Unauthorized: Driver identity mismatch' });
+        const authCheck = await verifyActiveDriverUser(authUser);
+        if (!authCheck.ok) {
+          socket.emit('request:accept_error', {
+            code: authCheck.code,
+            message: authCheck.message,
+          });
           return;
         }
 
-        // Find request
-        const request = await prisma.emergencyRequest.findUnique({
-          where: { id: requestId },
-        });
+        const payload = (data && typeof data === 'object' ? data : {}) as any;
 
-        if (!request) {
-          socket.emit('request:accept_error', { message: 'Emergency request not found' });
+        // Derive driverId strictly from verified socket identity; reject conflicting client-supplied ID
+        if (
+          payload.driverId !== undefined &&
+          payload.driverId !== null &&
+          String(payload.driverId).trim() !== '' &&
+          String(payload.driverId) !== String(authCheck.driverId)
+        ) {
+          socket.emit('request:accept_error', {
+            code: 'DRIVER_IDENTITY_MISMATCH',
+            message: 'Unauthorized: Driver identity mismatch',
+          });
           return;
         }
 
-        // Check if request is still pending (locking mechanism)
-        if (request.status !== RequestStatus.PENDING) {
-          if (request.status === RequestStatus.ACCEPTED && request.driverId === driverId) {
-            // Safe idempotent replay: this driver already claimed this request
-            socket.emit('trip:status_success', { request, isIdempotentReplay: true });
+        const driverId = authCheck.driverId;
+        const driverUser = authCheck.driverUser;
+        const rawRequestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : '';
+        const rawAttemptId = typeof payload.attemptId === 'string' ? payload.attemptId.trim() : '';
+
+        if (!rawRequestId && !rawAttemptId) {
+          socket.emit('request:accept_error', {
+            code: 'INVALID_REQUEST',
+            message: 'requestId or attemptId is required',
+          });
+          return;
+        }
+
+        console.log(`Driver ${driverId} attempting to accept request ${rawRequestId || rawAttemptId}`);
+        const dispatchMod = await import('./services/dispatchEngine');
+
+        const acceptWithAttempt = async (
+          targetAttemptId: string,
+          targetRequestId: string,
+          candidateAttempts?: any[]
+        ) => {
+          const acceptResult = await dispatchMod.atomicallyAcceptOffer(targetAttemptId, driverId);
+          if (!acceptResult.success) {
+            socket.emit('request:accept_error', {
+              code: acceptResult.code || 'ACCEPT_FAILED',
+              message: acceptResult.error || 'Failed to accept emergency offer.',
+            });
             return;
           }
-          socket.emit('request:accept_error', { message: 'This request has already been claimed by another driver.' });
-          return;
-        }
 
-        // Check if driver has an active ambulance
-        const ambulance = await prisma.ambulance.findUnique({
-          where: { driverId },
-          include: { driver: true },
-        });
-
-        if (!ambulance) {
-          socket.emit('request:accept_error', { message: 'Ambulance vehicle details not configured.' });
-          return;
-        }
-
-        // Transaction: Update request status and claim driver, and mark driver as unavailable
-        const updatedRequest = await prisma.$transaction(async (tx) => {
-          // Update request
-          const req = await tx.emergencyRequest.update({
-            where: { id: requestId },
-            data: {
-              status: RequestStatus.ACCEPTED,
-              driverId: driverId,
-            },
+          const updatedRequest = await prisma.emergencyRequest.findUnique({
+            where: { id: targetRequestId },
             include: {
-              patient: {
-                include: { patientProfile: true },
-              },
+              patient: { select: { id: true, name: true, phone: true, patientProfile: true } },
+              driver: { select: { id: true, name: true, phone: true } },
+              ambulance: true,
               hospital: true,
+              trip: true,
             },
           });
 
-          // Mark driver as unavailable (currently active on trip)
-          await tx.ambulance.update({
-            where: { driverId },
-            data: { isAvailable: false },
-          });
+          const attemptsList =
+            candidateAttempts ||
+            (await prisma.dispatchAttempt.findMany({ where: { requestId: targetRequestId } }));
+          for (const att of attemptsList) {
+            if (att.driverId && att.driverId !== driverId) {
+              io.to(`driver:${att.driverId}`).emit('request:claimed', {
+                requestId: targetRequestId,
+                claimerDriverId: driverId,
+              });
+            }
+          }
 
-          return req;
+          socket.emit('request:accept_success', {
+            request: sanitizeRequestForSocket(updatedRequest),
+            trip: acceptResult.trip,
+          });
+        };
+
+        // Path A: Direct DispatchAttempt ID provided
+        if (rawAttemptId) {
+          const targetAttempt = await prisma.dispatchAttempt.findUnique({ where: { id: rawAttemptId } });
+          if (!targetAttempt) {
+            socket.emit('request:accept_error', { code: 'OFFER_NOT_FOUND', message: 'Dispatch offer not found' });
+            return;
+          }
+          if (rawRequestId && targetAttempt.requestId !== rawRequestId) {
+            socket.emit('request:accept_error', { code: 'REQUEST_MISMATCH', message: 'Offer does not match request' });
+            return;
+          }
+          await acceptWithAttempt(rawAttemptId, targetAttempt.requestId);
+          return;
+        }
+
+        // Path B: Check if this request belongs to the DispatchEngine DispatchAttempt pipeline
+        const requestAttempts = await prisma.dispatchAttempt.findMany({
+          where: { requestId: rawRequestId },
         });
 
-        // Broadcast to patient
-        const patientSocketId = patientSockets.get(updatedRequest.patientId);
-        if (patientSocketId) {
-          io.to(patientSocketId).emit('request:accepted', {
-            request: updatedRequest,
-            driverName: ambulance?.driver?.name || 'Unknown',
-            driverPhone: ambulance?.driver?.phone || '',
+        if (requestAttempts.length > 0) {
+          const offeredAttempt = requestAttempts.find(
+            (a: any) => a.driverId === driverId && a.status === DispatchAttemptStatus.OFFERED
+          );
+
+          if (!offeredAttempt) {
+            const anyDriverAttempt = requestAttempts.find((a: any) => a.driverId === driverId);
+            const existingRequest = await prisma.emergencyRequest.findUnique({ where: { id: rawRequestId } });
+            if (
+              existingRequest &&
+              existingRequest.status !== RequestStatus.OFFERED &&
+              existingRequest.status !== RequestStatus.SEARCHING
+            ) {
+              socket.emit('request:accept_error', {
+                code: 'REQUEST_ALREADY_ASSIGNED',
+                message: 'This request has already been claimed by another driver or closed.',
+              });
+            } else if (!anyDriverAttempt) {
+              socket.emit('request:accept_error', {
+                code: 'UNAUTHORIZED_DRIVER',
+                message: 'Unauthorized: offer was not addressed to this driver',
+              });
+            } else {
+              socket.emit('request:accept_error', {
+                code: 'OFFER_NOT_OFFERED',
+                message: `Offer is no longer valid (status: ${anyDriverAttempt.status})`,
+              });
+            }
+            return;
+          }
+
+          await acceptWithAttempt(offeredAttempt.id, rawRequestId, requestAttempts);
+          return;
+        }
+
+        // Path C: Legacy socket-* dispatch queue acceptance (serialized & atomic)
+        await dispatchMod.withRequestLock(rawRequestId, async () => {
+          const request = await prisma.emergencyRequest.findUnique({
+            where: { id: rawRequestId },
+          });
+
+          if (!request) {
+            socket.emit('request:accept_error', {
+              code: 'OFFER_NOT_FOUND',
+              message: 'Emergency request not found',
+            });
+            return;
+          }
+
+          if (request.status !== RequestStatus.PENDING) {
+            socket.emit('request:accept_error', {
+              code: 'REQUEST_ALREADY_ASSIGNED',
+              message:
+                request.driverId === driverId
+                  ? 'This request has already been accepted.'
+                  : 'This request has already been claimed by another driver.',
+            });
+            return;
+          }
+
+          // Strict offer check: only the authenticated driver currently offered the request may accept
+          const queue = dispatchQueues.get(rawRequestId);
+          const currentOfferedDriverId = queue ? queue.candidates[queue.currentIndex] : null;
+          if (!queue || currentOfferedDriverId !== driverId) {
+            socket.emit('request:accept_error', {
+              code: 'UNAUTHORIZED_DRIVER',
+              message: 'Unauthorized: You do not hold an active offer for this emergency request.',
+            });
+            return;
+          }
+
+          const ambulance = await prisma.ambulance.findUnique({
+            where: { driverId },
+            include: { driver: true, hospital: true, operator: true },
+          });
+
+          if (!ambulance) {
+            socket.emit('request:accept_error', {
+              code: 'AMBULANCE_NOT_FOUND',
+              message: 'Ambulance vehicle details not configured.',
+            });
+            return;
+          }
+
+          if (!ambulance.isAvailable || ambulance.maintenanceStatus === 'OUT_OF_SERVICE') {
+            socket.emit('request:accept_error', {
+              code: 'VEHICLE_UNAVAILABLE',
+              message: 'Your ambulance is currently unavailable or out of service.',
+            });
+            return;
+          }
+
+          // Reject if driver already holds an active non-terminal emergency assignment
+          const existingDriverAssignment = await prisma.emergencyRequest.findFirst({
+            where: {
+              driverId,
+              status: {
+                in: [
+                  RequestStatus.ACCEPTED,
+                  RequestStatus.ARRIVING,
+                  RequestStatus.AMBULANCE_ARRIVING,
+                  RequestStatus.PATIENT_PICKED_UP,
+                  RequestStatus.IN_TRANSIT,
+                  RequestStatus.AT_DESTINATION,
+                  RequestStatus.AT_HOSPITAL,
+                ],
+              },
+            },
+          });
+          if (existingDriverAssignment) {
+            socket.emit('request:accept_error', {
+              code: 'DRIVER_BUSY',
+              message: 'You already have an active emergency assignment.',
+            });
+            return;
+          }
+
+          // Non-demo requests must never bypass full dispatch eligibility checks
+          if (!request.isDemo) {
+            const driverProfile = await prisma.driverProfile.findUnique({ where: { userId: driverId } });
+            let org: any = null;
+            if (ambulance.hospitalId && ambulance.hospital) {
+              org = {
+                type: 'HOSPITAL' as const,
+                id: ambulance.hospital.id,
+                name: ambulance.hospital.name,
+                verificationState: ambulance.hospital.verificationState,
+                isDemo: ambulance.hospital.isDemo,
+              };
+            } else if (ambulance.operatorId && ambulance.operator) {
+              org = {
+                type: 'PRIVATE_OPERATOR' as const,
+                id: ambulance.operator.id,
+                name: ambulance.operator.name,
+                verificationState: ambulance.operator.verificationState,
+                isDemo: ambulance.operator.isDemo,
+              };
+            }
+            const eligibility = await dispatchMod.evaluateCandidateEligibility(
+              { ambulance, driver: driverUser, driverProfile, organization: org },
+              { requiredAmbulanceType: request.requiredAmbulanceType, isDemoRequest: false }
+            );
+            if (!eligibility.eligible) {
+              socket.emit('request:accept_error', {
+                code: 'ELIGIBILITY_RECHECK_FAILED',
+                message: `Driver or ambulance is not eligible: ${eligibility.denialReasons.join(', ')}`,
+              });
+              return;
+            }
+          }
+
+          // Atomic conditional claim inside transaction
+          const txResult = await prisma.$transaction(async (tx: any) => {
+            const ambClaim = await tx.ambulance.updateMany({
+              where: { id: ambulance.id, isAvailable: true },
+              data: { isAvailable: false },
+            });
+            if (!ambClaim || ambClaim.count === 0) {
+              return { conflict: 'VEHICLE_UNAVAILABLE' as const };
+            }
+
+            const reqClaim = await tx.emergencyRequest.updateMany({
+              where: { id: rawRequestId, status: RequestStatus.PENDING },
+              data: {
+                status: RequestStatus.ACCEPTED,
+                driverId,
+                ambulanceId: ambulance.id,
+                operatorId: request.operatorId || ambulance.operatorId || null,
+              },
+            });
+            if (!reqClaim || reqClaim.count === 0) {
+              // Compensate in case underlying transaction engine does not auto-rollback on return
+              await tx.ambulance.update({
+                where: { id: ambulance.id },
+                data: { isAvailable: true },
+              }).catch(() => {});
+              return { conflict: 'REQUEST_ALREADY_ASSIGNED' as const };
+            }
+
+            const reqRecord = await tx.emergencyRequest.findUnique({
+              where: { id: rawRequestId },
+              include: {
+                patient: { include: { patientProfile: true } },
+                driver: { select: { id: true, name: true, phone: true } },
+                ambulance: true,
+                hospital: true,
+              },
+            });
+
+            return { updatedRequest: reqRecord };
+          });
+
+          if (!txResult || 'conflict' in txResult || !txResult.updatedRequest) {
+            socket.emit('request:accept_error', {
+              code: (txResult as any)?.conflict || 'REQUEST_ALREADY_ASSIGNED',
+              message:
+                (txResult as any)?.conflict === 'VEHICLE_UNAVAILABLE'
+                  ? 'Ambulance vehicle is no longer available.'
+                  : 'This request has already been claimed by another driver.',
+            });
+            return;
+          }
+
+          const sanitizedRequest = sanitizeRequestForSocket({
+            ...txResult.updatedRequest,
+            driver: {
+              id: driverUser.id,
+              name: driverUser.name,
+              phone: driverUser.phone,
+              ambulance,
+            },
+            ambulance,
+          });
+
+          const lastAmbPing = ambulance.lastUpdated ? new Date(ambulance.lastUpdated).getTime() : 0;
+          const hasValidFreshLoc =
+            !sanitizedRequest.isDemo &&
+            lastAmbPing > 0 &&
+            Date.now() - lastAmbPing <= 30 * 60 * 1000 &&
+            typeof ambulance.currentLat === 'number' &&
+            typeof ambulance.currentLng === 'number' &&
+            !Number.isNaN(ambulance.currentLat) &&
+            !Number.isNaN(ambulance.currentLng) &&
+            (ambulance.currentLat !== 0 || ambulance.currentLng !== 0);
+
+          // Broadcast strictly to intended authenticated patient room
+          io.to(`patient:${sanitizedRequest.patientId}`).emit('request:accepted', {
+            request: sanitizedRequest,
+            driverName: ambulance?.driver?.name || driverUser.name || 'Unknown',
+            driverPhone: ambulance?.driver?.phone || driverUser.phone || '',
             vehicleNumber: ambulance?.vehicleNumber,
             ambulanceType: ambulance?.ambulanceType,
-            lat: ambulance?.currentLat,
-            lng: ambulance?.currentLng,
+            lat: hasValidFreshLoc ? ambulance.currentLat : null,
+            lng: hasValidFreshLoc ? ambulance.currentLng : null,
+            isDemo: Boolean(sanitizedRequest.isDemo),
           });
-        }
 
-        // Broadcast dismiss event to other drivers
-        io.emit('request:claimed', { requestId, claimerDriverId: driverId });
+          // Broadcast dismiss event only to candidate drivers in the queue + super admin
+          for (const candId of queue.candidates) {
+            if (candId !== driverId) {
+              io.to(`driver:${candId}`).emit('request:claimed', {
+                requestId: rawRequestId,
+                claimerDriverId: driverId,
+              });
+            }
+          }
 
-        // Broadcast update to Hospital ER board
-        io.to('hospital_room').emit('hospital:emergency_claimed', {
-          request: updatedRequest,
-          driverName: ambulance?.driver?.name || 'Unknown',
-          driverPhone: ambulance?.driver?.phone || '',
-          vehicleNumber: ambulance?.vehicleNumber,
+          // Broadcast update strictly to the assigned Hospital ER room (never global hospital_room)
+          if (sanitizedRequest.hospitalId) {
+            io.to(`hospital:${sanitizedRequest.hospitalId}`).emit('hospital:emergency_claimed', {
+              request: sanitizedRequest,
+              driverName: ambulance?.driver?.name || driverUser.name || 'Unknown',
+              driverPhone: ambulance?.driver?.phone || driverUser.phone || '',
+              vehicleNumber: ambulance?.vehicleNumber,
+            });
+          }
+
+          // Emit success back to the claiming driver
+          socket.emit('request:accept_success', { request: sanitizedRequest });
+
+          // Update Super Admin telemetry
+          io.to('telemetry_room').emit('telemetry:update');
+
+          // Delete matching queue from in-memory dispatch queues
+          dispatchQueues.delete(rawRequestId);
         });
-
-        // Emit success back to the claiming driver
-        socket.emit('request:accept_success', { request: updatedRequest });
-
-        // Update Super Admin telemetry
-        io.to('telemetry_room').emit('telemetry:update');
-
-        // Delete matching queue from in-memory dispatch queues
-        dispatchQueues.delete(requestId);
-
-        // Start routing simulation on accept ONLY if request or vehicle is explicitly marked DEMO/SIMULATED
-        if (updatedRequest.isDemo || ambulance.isDemo) {
-          startRouteSimulation(io, requestId, driverId, ambulance.currentLat, ambulance.currentLng, updatedRequest.pickupLat, updatedRequest.pickupLng);
-        }
-
       } catch (err: any) {
         console.error('Accepting request error:', err);
         socket.emit('request:accept_error', { message: 'Failed to process request acceptance.' });
       }
     });
 
-    // Driver Slide to Decline/Reject Emergency Request (Pass to next driver)
-    socket.on('request:reject', async (data: { requestId: string; driverId: string }) => {
-      const { requestId, driverId } = data;
-      console.log(`Driver ${driverId} rejected request ${requestId}`);
-
-      const queue = dispatchQueues.get(requestId);
-      if (queue) {
-        if (queue.candidates[queue.currentIndex] === driverId) {
-          queue.currentIndex++;
-          if (queue.currentIndex < queue.candidates.length) {
-            const nextDriverId = queue.candidates[queue.currentIndex];
-            const nextDriverSocketId = driverSockets.get(nextDriverId);
-            if (nextDriverSocketId) {
-              console.log(`Request ${requestId} passed to next closest driver ${nextDriverId}`);
-              io.to(nextDriverSocketId).emit('request:new', queue.payload);
-            }
-          } else {
-            console.log(`All candidate drivers declined request ${requestId}`);
-            // Update request status to REJECTED in database
-            await prisma.emergencyRequest.update({
-              where: { id: requestId },
-              data: { status: RequestStatus.REJECTED }
-            });
-
-            // Notify patient of failure
-            const request = await prisma.emergencyRequest.findUnique({
-              where: { id: requestId }
-            });
-            if (request) {
-              const patientSocketId = patientSockets.get(request.patientId);
-              if (patientSocketId) {
-                io.to(patientSocketId).emit('sos:error', {
-                  message: 'All nearby emergency ambulances are currently engaged. Please hold, dispatch command is routing out-of-network responders.'
-                });
-              }
-            }
-            dispatchQueues.delete(requestId);
-          }
-        }
-      }
-    });
-
-    // Driver Update Trip Status in Real-Time
-    socket.on('trip:status_update', async (data: {
-      requestId: string;
-      driverId: string;
-      status: 'ACCEPTED' | 'ARRIVING' | 'IN_TRANSIT' | 'AT_HOSPITAL' | 'COMPLETED' | 'REJECTED';
-    }) => {
-      const { requestId, driverId, status } = data;
-      console.log(`Driver ${driverId} updating request ${requestId} to status ${status}`);
-
+    // Driver Slide to Decline/Reject Emergency Request (Authenticated & Offered Driver Only)
+    socket.on('request:reject', async (data: { requestId?: string; driverId?: string; reason?: string } | null) => {
       try {
-        const reqStatus = status as RequestStatus;
-
-        // Fetch the request
-        const request = await prisma.emergencyRequest.findUnique({
-          where: { id: requestId },
-        });
-
-        if (!request) {
-          socket.emit('trip:status_error', { message: 'Trip not found' });
+        const authCheck = await verifyActiveDriverUser(authUser);
+        if (!authCheck.ok) {
+          socket.emit('request:reject_error', { code: authCheck.code, message: authCheck.message });
           return;
         }
 
-        const isCompleted = reqStatus === RequestStatus.COMPLETED;
-        const isRejected = reqStatus === RequestStatus.REJECTED;
+        const payload = (data && typeof data === 'object' ? data : {}) as any;
+        if (
+          payload.driverId !== undefined &&
+          payload.driverId !== null &&
+          String(payload.driverId).trim() !== '' &&
+          String(payload.driverId) !== String(authCheck.driverId)
+        ) {
+          socket.emit('request:reject_error', {
+            code: 'DRIVER_IDENTITY_MISMATCH',
+            message: 'Unauthorized: Driver identity mismatch',
+          });
+          return;
+        }
 
-        const updatedRequest = await prisma.$transaction(async (tx) => {
-          const req = await tx.emergencyRequest.update({
+        const driverId = authCheck.driverId;
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : '';
+        if (!requestId) return;
+
+        console.log(`Driver ${driverId} rejected request ${requestId}`);
+        const dispatchMod = await import('./services/dispatchEngine');
+
+        await dispatchMod.withRequestLock(requestId, async () => {
+          const offeredAttempt = await prisma.dispatchAttempt.findFirst({
+            where: { requestId, driverId, status: DispatchAttemptStatus.OFFERED },
+          });
+          if (offeredAttempt) {
+            await dispatchMod.rejectOrExpireOffer(offeredAttempt.id, driverId, 'REJECT', payload.reason);
+            return;
+          }
+
+          const currentRequest = await prisma.emergencyRequest.findUnique({ where: { id: requestId } });
+          if (!currentRequest || currentRequest.status !== RequestStatus.PENDING) {
+            return;
+          }
+
+          const queue = dispatchQueues.get(requestId);
+          if (queue && queue.candidates[queue.currentIndex] === driverId) {
+            queue.currentIndex++;
+            if (queue.currentIndex < queue.candidates.length) {
+              const nextDriverId = queue.candidates[queue.currentIndex];
+              console.log(`Request ${requestId} passed to next closest driver ${nextDriverId}`);
+              io.to(`driver:${nextDriverId}`).emit('request:new', queue.payload);
+            } else {
+              console.log(`All candidate drivers declined request ${requestId}`);
+              const updated = await prisma.emergencyRequest.updateMany({
+                where: { id: requestId, status: RequestStatus.PENDING },
+                data: { status: RequestStatus.REJECTED },
+              });
+
+              if (updated && updated.count > 0) {
+                io.to(`patient:${currentRequest.patientId}`).emit('sos:error', {
+                  message: 'All nearby emergency ambulances are currently engaged. Please hold, dispatch command is routing out-of-network responders.',
+                });
+              }
+              dispatchQueues.delete(requestId);
+            }
+          }
+        });
+      } catch (err) {
+        console.error('Rejecting request error:', err);
+      }
+    });
+
+    // Driver Update Trip Status in Real-Time (Authenticated Assigned Driver Only)
+    socket.on('trip:status_update', async (data: {
+      requestId?: string;
+      driverId?: string;
+      status?: string;
+    } | null) => {
+      try {
+        const authCheck = await verifyActiveDriverUser(authUser);
+        if (!authCheck.ok) {
+          socket.emit('trip:status_error', { code: authCheck.code, message: authCheck.message });
+          return;
+        }
+
+        const payload = (data && typeof data === 'object' ? data : {}) as any;
+        if (
+          payload.driverId !== undefined &&
+          payload.driverId !== null &&
+          String(payload.driverId).trim() !== '' &&
+          String(payload.driverId) !== String(authCheck.driverId)
+        ) {
+          socket.emit('trip:status_error', {
+            code: 'DRIVER_IDENTITY_MISMATCH',
+            message: 'Unauthorized: Driver identity mismatch',
+          });
+          return;
+        }
+
+        const driverId = authCheck.driverId;
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : '';
+        const status = typeof payload.status === 'string' ? payload.status.trim() : '';
+
+        if (!requestId || !ALLOWED_SOCKET_DRIVER_STATUSES.has(status)) {
+          socket.emit('trip:status_error', {
+            code: 'INVALID_STATUS_UPDATE',
+            message: 'Valid requestId and allowed trip status are required.',
+          });
+          return;
+        }
+
+        console.log(`Driver ${driverId} updating request ${requestId} to status ${status}`);
+        const dispatchMod = await import('./services/dispatchEngine');
+
+        await dispatchMod.withRequestLock(requestId, async () => {
+          const reqStatus = status as RequestStatus;
+          const request = await prisma.emergencyRequest.findUnique({
             where: { id: requestId },
-            data: {
-              status: reqStatus,
-              completedAt: isCompleted ? new Date() : null,
-            },
-            include: {
-              patient: true,
-              hospital: true,
-            },
+            include: { trip: true },
           });
 
-          // If completed or rejected, free up the driver ambulance
-          if (isCompleted || isRejected) {
-            await tx.ambulance.update({
-              where: { driverId },
-              data: { isAvailable: true },
+          if (!request) {
+            socket.emit('trip:status_error', { code: 'TRIP_NOT_FOUND', message: 'Trip not found' });
+            return;
+          }
+
+          if (request.driverId !== driverId) {
+            socket.emit('trip:status_error', {
+              code: 'FORBIDDEN_DRIVER',
+              message: 'Forbidden: You are not the assigned driver for this emergency request.',
+            });
+            return;
+          }
+
+          if (TERMINAL_REQUEST_STATUSES.has(request.status)) {
+            socket.emit('trip:status_error', {
+              code: 'TERMINAL_STATE',
+              message: `Trip is already in terminal state (${request.status})`,
+            });
+            return;
+          }
+
+          const isCompleted = reqStatus === RequestStatus.COMPLETED;
+          const isRejected = reqStatus === RequestStatus.REJECTED;
+
+          const updatedRequest = await prisma.$transaction(async (tx: any) => {
+            const req = await tx.emergencyRequest.update({
+              where: { id: requestId },
+              data: {
+                status: reqStatus,
+                completedAt: isCompleted ? new Date() : null,
+              },
+              include: {
+                patient: { select: { id: true, name: true, phone: true, patientProfile: true } },
+                driver: { select: { id: true, name: true, phone: true } },
+                ambulance: true,
+                hospital: true,
+                trip: true,
+              },
+            });
+
+            if (request.trip) {
+              let tripStatus: TripLifecycleStatus | null = null;
+              if (reqStatus === RequestStatus.ARRIVING || reqStatus === RequestStatus.AMBULANCE_ARRIVING) {
+                tripStatus = TripLifecycleStatus.AMBULANCE_ARRIVING;
+              } else if (reqStatus === RequestStatus.PATIENT_PICKED_UP) {
+                tripStatus = TripLifecycleStatus.PATIENT_PICKED_UP;
+              } else if (reqStatus === RequestStatus.IN_TRANSIT) {
+                tripStatus = TripLifecycleStatus.IN_TRANSIT;
+              } else if (reqStatus === RequestStatus.AT_HOSPITAL || reqStatus === RequestStatus.AT_DESTINATION) {
+                tripStatus = TripLifecycleStatus.AT_DESTINATION;
+              } else if (reqStatus === RequestStatus.COMPLETED) {
+                tripStatus = TripLifecycleStatus.COMPLETED;
+              } else if (reqStatus === RequestStatus.REJECTED) {
+                tripStatus = TripLifecycleStatus.CANCELLED;
+              }
+              if (tripStatus) {
+                await tx.emergencyTrip.update({
+                  where: { id: request.trip.id },
+                  data: {
+                    status: tripStatus,
+                    ...(isCompleted ? { completedAt: new Date() } : {}),
+                  },
+                });
+              }
+            }
+
+            // If completed or rejected, free up the driver ambulance
+            if (isCompleted || isRejected) {
+              await tx.ambulance.update({
+                where: request.ambulanceId ? { id: request.ambulanceId } : { driverId },
+                data: { isAvailable: true },
+              });
+            }
+
+            return req;
+          });
+
+          const sanitizedRequest = sanitizeRequestForSocket(updatedRequest);
+
+          // Fetch driver vehicle details for status broadcasts
+          const ambulance = await prisma.ambulance.findUnique({
+            where: { driverId },
+            include: { driver: true },
+          });
+
+          // Broadcast to patient room
+          io.to(`patient:${sanitizedRequest.patientId}`).emit('trip:status_changed', {
+            request: sanitizedRequest,
+            driverName: ambulance?.driver?.name || authCheck.driverUser.name || 'Unknown',
+            vehicleNumber: ambulance?.vehicleNumber,
+          });
+
+          // Broadcast strictly to assigned hospital ER board
+          if (sanitizedRequest.hospitalId) {
+            io.to(`hospital:${sanitizedRequest.hospitalId}`).emit('hospital:emergency_status_changed', {
+              request: sanitizedRequest,
+              driverName: ambulance?.driver?.name || authCheck.driverUser.name || 'Unknown',
+              vehicleNumber: ambulance?.vehicleNumber,
             });
           }
 
-          return req;
+          // Emit back to the driver
+          socket.emit('trip:status_success', { request: sanitizedRequest });
+
+          // Update Super Admin telemetry
+          io.to('telemetry_room').emit('telemetry:update');
+
+          if (reqStatus === RequestStatus.COMPLETED || reqStatus === RequestStatus.REJECTED || reqStatus === RequestStatus.AT_HOSPITAL) {
+            stopRouteSimulation(requestId);
+          }
         });
-
-        // Fetch driver vehicle details for status broadcasts
-        const ambulance = await prisma.ambulance.findUnique({
-          where: { driverId },
-          include: { driver: true },
-        });
-
-        // Broadcast to patient
-        const patientSocketId = patientSockets.get(updatedRequest.patientId);
-        if (patientSocketId) {
-          io.to(patientSocketId).emit('trip:status_changed', {
-            request: updatedRequest,
-            driverName: ambulance?.driver?.name || 'Unknown',
-            vehicleNumber: ambulance?.vehicleNumber,
-          });
-        }
-
-        // Broadcast to hospital ER board
-        io.to('hospital_room').emit('hospital:emergency_status_changed', {
-          request: updatedRequest,
-          driverName: ambulance?.driver?.name || 'Unknown',
-          vehicleNumber: ambulance?.vehicleNumber,
-        });
-
-        // Emit back to the driver
-        socket.emit('trip:status_success', { request: updatedRequest });
-
-        // Update Super Admin telemetry
-        io.to('telemetry_room').emit('telemetry:update');
-
-        // Start or stop routing simulation based on trip phase (demo requests only)
-        if (reqStatus === RequestStatus.IN_TRANSIT && updatedRequest.hospital && (updatedRequest.isDemo || ambulance?.isDemo)) {
-          startRouteSimulation(io, requestId, driverId, updatedRequest.pickupLat, updatedRequest.pickupLng, updatedRequest.hospital.lat, updatedRequest.hospital.lng);
-        } else if (reqStatus === RequestStatus.COMPLETED || reqStatus === RequestStatus.REJECTED || reqStatus === RequestStatus.AT_HOSPITAL) {
-          stopRouteSimulation(requestId);
-        }
-
       } catch (err: any) {
         console.error('Updating trip status error:', err);
         socket.emit('trip:status_error', { message: 'Failed to update trip status.' });
       }
     });
 
-    // Driver periodic location update
+    // Driver periodic location update (Authenticated Driver Only)
     socket.on('driver:location_update', async (data: {
-      driverId: string;
+      driverId?: string;
       lat: number;
       lng: number;
+      accuracy?: number;
+      speedKmH?: number;
       requestId?: string;
-    }) => {
-      const { driverId, lat, lng, requestId } = data;
-
+    } | null) => {
       try {
+        if (!authUser || !authUser.id || authUser.role !== Role.DRIVER) {
+          return;
+        }
+        const payload = (data && typeof data === 'object' ? data : {}) as any;
+        if (
+          payload.driverId !== undefined &&
+          payload.driverId !== null &&
+          String(payload.driverId).trim() !== '' &&
+          String(payload.driverId) !== String(authUser.id)
+        ) {
+          return;
+        }
+
+        const driverId = authUser.id;
+        const { lat, lng, accuracy, speedKmH, requestId } = payload;
+
+        if (isNaN(Number(lat)) || isNaN(Number(lng)) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+          return;
+        }
+
+        const driverUser = await prisma.user.findUnique({ where: { id: driverId } });
+        if (!driverUser || normalizeRole(driverUser.role) !== Role.DRIVER || !driverUser.isActive || driverUser.isSuspended) {
+          return;
+        }
+
         // 1. Update ambulance coordinates in database
+        const parsedSpeed = speedKmH !== undefined && !isNaN(Number(speedKmH)) ? Number(speedKmH) : undefined;
         const ambulance = await prisma.ambulance.update({
           where: { driverId },
           data: {
-            currentLat: lat,
-            currentLng: lng,
+            currentLat: Number(lat),
+            currentLng: Number(lng),
+            movementStatus: parsedSpeed !== undefined ? (parsedSpeed > 3.0 ? 'MOVING' : 'STOPPED') : 'STOPPED',
+            ...(parsedSpeed !== undefined ? { speedKmH: parsedSpeed } : {}),
             lastUpdated: new Date(),
           },
           include: { driver: true },
         });
 
+        let activeRequest: any = null;
+        if (requestId) {
+          const foundReq = await prisma.emergencyRequest.findUnique({
+            where: { id: requestId },
+            include: { trip: true },
+          });
+          if (foundReq && foundReq.driverId === driverId) {
+            activeRequest = foundReq;
+          }
+        } else {
+          activeRequest = await prisma.emergencyRequest.findFirst({
+            where: {
+              driverId,
+              status: {
+                in: [
+                  RequestStatus.ACCEPTED,
+                  RequestStatus.ARRIVING,
+                  RequestStatus.AMBULANCE_ARRIVING,
+                  RequestStatus.PATIENT_PICKED_UP,
+                  RequestStatus.IN_TRANSIT,
+                  RequestStatus.AT_DESTINATION,
+                  RequestStatus.AT_HOSPITAL,
+                ],
+              },
+            },
+            include: { trip: true },
+          });
+        }
+
+        await prisma.liveAmbulanceLocation.create({
+          data: {
+            vehicleId: ambulance.id,
+            tripId: activeRequest?.trip?.id || null,
+            latitude: lat,
+            longitude: lng,
+            gpsAccuracy: accuracy !== undefined && !isNaN(Number(accuracy)) && Number(accuracy) >= 0 ? Number(accuracy) : null,
+            speedKmH: speedKmH !== undefined && !isNaN(Number(speedKmH)) ? Number(speedKmH) : ((ambulance as any).speedKmH ?? 0),
+            movementStatus: (ambulance as any).movementStatus || 'UNKNOWN',
+          },
+        }).catch(() => {});
+
         // 2. Broadcast coordinates to the active patient with timestamp for freshness evaluation
         const locationPayload = {
           driverId,
+          ambulanceId: ambulance.id,
+          requestId: activeRequest?.id || requestId || null,
+          tripId: activeRequest?.trip?.id || null,
           lat,
           lng,
+          gpsAccuracy: accuracy ?? null,
           vehicleNumber: ambulance.vehicleNumber,
+          isDemo: Boolean(activeRequest?.isDemo || ambulance.isDemo),
+          isSimulated: false,
           timestamp: new Date().toISOString(),
-          speedKmH: (ambulance as any).speedKmH ?? 0,
+          speedKmH: speedKmH ?? (ambulance as any).speedKmH ?? 0,
         };
 
-        if (requestId) {
-          const request = await prisma.emergencyRequest.findUnique({
-            where: { id: requestId },
-          });
+        if (activeRequest) {
+          io.to(`patient:${activeRequest.patientId}`).emit('driver:location_changed', locationPayload);
 
-          if (request) {
-            const patientSocketId = patientSockets.get(request.patientId);
-            if (patientSocketId) {
-              io.to(patientSocketId).emit('driver:location_changed', locationPayload);
-            }
-          }
+          emitEmergencyEvent(
+            'driver_location_updated',
+            {
+              patientId: activeRequest.patientId,
+              driverId,
+              hospitalId: activeRequest.hospitalId,
+              operatorId: activeRequest.operatorId,
+              requestId: activeRequest.id,
+            },
+            locationPayload
+          );
+        } else {
+          emitEmergencyEvent(
+            'driver_location_updated',
+            { driverId, hospitalId: ambulance.hospitalId, operatorId: ambulance.operatorId },
+            locationPayload
+          );
         }
 
-        // 3. Broadcast to hospital board if driving to ER
-        io.to('hospital_room').emit('driver:location_changed', locationPayload);
+        // 3. Broadcast strictly to the assigned or owning hospital board
+        if (activeRequest?.hospitalId) {
+          io.to(`hospital:${activeRequest.hospitalId}`).emit('driver:location_changed', locationPayload);
+        } else if (ambulance.hospitalId) {
+          io.to(`hospital:${ambulance.hospitalId}`).emit('driver:location_changed', locationPayload);
+        }
 
         // 4. Update Telemetry room
         io.to('telemetry_room').emit('telemetry:driver_moved', {
@@ -1186,14 +1869,13 @@ async function startRouteSimulation(
       });
 
       if (request) {
-        const patientSocketId = patientSockets.get(request.patientId);
-        if (patientSocketId) {
-          io.to(patientSocketId).emit('driver:location_changed', simPayload);
+        io.to(`patient:${request.patientId}`).emit('driver:location_changed', simPayload);
+
+        // 3. Broadcast strictly to the assigned hospital board
+        if (request.hospitalId) {
+          io.to(`hospital:${request.hospitalId}`).emit('driver:location_changed', simPayload);
         }
       }
-
-      // 3. Broadcast to hospital board
-      io.to('hospital_room').emit('driver:location_changed', simPayload);
 
       // 4. Update Telemetry room
       io.to('telemetry_room').emit('telemetry:driver_moved', simPayload);

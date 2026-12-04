@@ -1,8 +1,11 @@
 /**
- * Replaceable Routing Adapter for LifeLink
- * Supports Mapbox Directions v5, OpenStreetMap OSRM, and zero-cost Haversine fallback.
+ * Replaceable Unified Routing Adapter for LifeLink
+ * Supports OpenStreetMap OSRM Public Engine, Backend Proxy Fallback, Mapbox Directions v5,
+ * and zero-cost Haversine straight-line distance fallback.
  * Strictly adheres to rule: Never manufacture road routes or fake ETAs.
  */
+
+import { isValidCoordinate, calculateHaversineDistanceKm } from '../services/locationService';
 
 export interface RouteResult {
   coordinates: [number, number][]; // [lat, lng][]
@@ -16,25 +19,7 @@ export interface RouteResult {
   disclaimer?: string;
 }
 
-// Haversine formula for exact straight-line geographic distance
-export function calculateHaversineDistanceKm(
-  lat1: number,
-  lon1: number,
-  lat2: number,
-  lon2: number
-): number {
-  const R = 6371; // Earth's radius in km
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(R * c * 100) / 100;
-}
+export { calculateHaversineDistanceKm };
 
 export async function fetchDirections(
   start: [number, number],
@@ -44,13 +29,22 @@ export async function fetchDirections(
 ): Promise<RouteResult> {
   const [startLat, startLng] = start;
   const [endLat, endLng] = end;
+
+  // 1. Strict Coordinate Validation
+  if (!isValidCoordinate(startLat, startLng) || !isValidCoordinate(endLat, endLng)) {
+    throw new Error('INVALID_COORDINATES: Start and end coordinates must be valid numbers between -90..90 and -180..180 and not (0,0).');
+  }
+
   const coordinates = `${startLng},${startLat};${endLng},${endLat}`;
 
-  // 1. Try Mapbox Directions API if token is provided
+  // 2. Try Mapbox Directions API if token is provided
   if (mapboxToken && mapboxToken.trim().length > 0) {
     try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
       const mapboxUrl = `https://api.mapbox.com/directions/v5/${profile}/${coordinates}?geometries=geojson&overview=full&steps=true&access_token=${mapboxToken.trim()}`;
-      const response = await fetch(mapboxUrl);
+      const response = await fetch(mapboxUrl, { signal: controller.signal });
+      clearTimeout(timer);
 
       if (response.ok) {
         const data = await response.json();
@@ -75,21 +69,24 @@ export async function fetchDirections(
           };
         }
       }
-    } catch (err) {
+    } catch {
       // Continue to open-source OSRM
     }
   }
 
-  // 2. Try OpenStreetMap OSRM Public Routing Engine
+  // 3. Try OpenStreetMap OSRM Public Routing Engine with AbortController
   try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
     const osrmBase =
       import.meta.env.VITE_OSRM_ROUTING_URL || 'https://router.project-osrm.org/route/v1/driving';
     const osrmUrl = `${osrmBase.replace(/\/$/, '')}/${coordinates}?geometries=geojson&overview=full&steps=true`;
-    const response = await fetch(osrmUrl);
+    const response = await fetch(osrmUrl, { signal: controller.signal });
+    clearTimeout(timer);
 
     if (response.ok) {
       const data = await response.json();
-      if (data.routes && data.routes.length > 0) {
+      if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
         const route = data.routes[0];
         const rawCoords = route.geometry.coordinates;
         const latLngs: [number, number][] = rawCoords.map((c: [number, number]) => [c[1], c[0]]);
@@ -108,11 +105,34 @@ export async function fetchDirections(
         };
       }
     }
-  } catch (err) {
-    // Fallback to straight-line
+  } catch {
+    // Continue to backend proxy
   }
 
-  // 3. Honest Straight-Line Distance Fallback
+  // 4. Try Backend Routing Proxy Endpoint (in case of client-side ad-blockers / CORS)
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    const apiBase = import.meta.env.VITE_API_URL || '/api';
+    const proxyUrl = `${apiBase}/v1/routing/directions?startLat=${startLat}&startLng=${startLng}&endLat=${endLat}&endLng=${endLng}`;
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null;
+    const response = await fetch(proxyUrl, {
+      signal: controller.signal,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    clearTimeout(timer);
+
+    if (response.ok) {
+      const json = await response.json();
+      if (json.data && json.data.coordinates) {
+        return json.data;
+      }
+    }
+  } catch {
+    // Continue to straight-line fallback
+  }
+
+  // 5. Honest Straight-Line Distance Fallback
   // Never fabricate simulated road curves or fake traffic ETAs when routing services are down.
   const directDistance = calculateHaversineDistanceKm(startLat, startLng, endLat, endLng);
 

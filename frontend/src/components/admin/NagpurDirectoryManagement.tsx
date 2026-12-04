@@ -13,6 +13,11 @@ import {
   ExternalLink,
   ShieldAlert,
   FileSpreadsheet,
+  Database,
+  Download,
+  Stethoscope,
+  Map as MapIcon,
+  RotateCw,
 } from 'lucide-react';
 
 interface NagpurDirectoryManagementProps {
@@ -24,7 +29,7 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
   apiFetch,
   partnerHospitals,
 }) => {
-  const [subTab, setSubTab] = useState<'FACILITIES' | 'AMBULANCES' | 'IMPORT_REVIEW'>('FACILITIES');
+  const [subTab, setSubTab] = useState<'FACILITIES' | 'AMBULANCES' | 'TALUKA_COVERAGE' | 'DATA_SOURCES' | 'IMPORT_REVIEW'>('FACILITIES');
   const [loading, setLoading] = useState(true);
   const [summary, setSummary] = useState<any>(null);
 
@@ -39,8 +44,20 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
   const [ambSearch, setAmbSearch] = useState('');
   const [ambTypeFilter, setAmbTypeFilter] = useState('');
 
-  // Review issues list
+  // Review issues, sources & logs
   const [reviewIssues, setReviewIssues] = useState<any[]>([]);
+  const [dataSources, setDataSources] = useState<any[]>([]);
+  const [importLogs, setImportLogs] = useState<any[]>([]);
+  const [sourceSyncLoading, setSourceSyncLoading] = useState(false);
+  const [sourceSyncReport, setSourceSyncReport] = useState<any | null>(null);
+  const [retryingLogId, setRetryingLogId] = useState<string | null>(null);
+
+  // Bulk CSV/JSON Upload Preview state
+  const [uploadEntityType, setUploadEntityType] = useState<'FACILITY' | 'AMBULANCE' | 'DOCTOR'>('FACILITY');
+  const [uploadPreview, setUploadPreview] = useState<any | null>(null);
+  const [uploadLoading, setUploadLoading] = useState(false);
+  const [uploadOutcome, setUploadOutcome] = useState<string | null>(null);
+  const [issueTypeFilter, setIssueTypeFilter] = useState('ALL');
 
   // Linking modal state
   const [linkingFacility, setLinkingFacility] = useState<any | null>(null);
@@ -66,10 +83,116 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
 
       const issueRes = await apiFetch('/directory/admin/review-issues');
       if (issueRes.success) setReviewIssues(issueRes.data || []);
+
+      const srcRes = await apiFetch('/directory/admin/sources');
+      if (srcRes.success) setDataSources(srcRes.data || []);
+
+      const logRes = await apiFetch('/directory/admin/import-logs');
+      if (logRes.success) setImportLogs(logRes.data || []);
     } catch (err) {
       console.error('Failed to load directory data:', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleTriggerMultiSourceSync = async () => {
+    setSourceSyncLoading(true);
+    setSourceSyncReport(null);
+    try {
+      const res = await apiFetch('/directory/admin/sources/sync', { method: 'POST' });
+      if (res.success) {
+        setSourceSyncReport(res.report);
+        loadDirectoryData();
+      } else {
+        setSourceSyncReport({ error: res.error || 'Sync failed' });
+      }
+    } catch (err: any) {
+      setSourceSyncReport({ error: err?.message || 'Sync request failed' });
+    } finally {
+      setSourceSyncLoading(false);
+    }
+  };
+
+  const handleRetryImportLog = async (logId: string) => {
+    setRetryingLogId(logId);
+    try {
+      await apiFetch(`/directory/admin/import-logs/${logId}/retry`, { method: 'POST' });
+      loadDirectoryData();
+    } catch (err) {
+      console.error('Retry failed:', err);
+    } finally {
+      setRetryingLogId(null);
+    }
+  };
+
+  const handleFileUploadPreview = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadLoading(true);
+    setUploadOutcome(null);
+    setUploadPreview(null);
+    try {
+      const text = await file.text();
+      const format = file.name.toLowerCase().endsWith('.json') ? 'json' : 'csv';
+      const res = await apiFetch('/directory/admin/import/parse-file', {
+        method: 'POST',
+        body: JSON.stringify({ format, content: text, entityType: uploadEntityType }),
+      });
+      if (res.success) {
+        setUploadPreview(res.preview);
+      } else {
+        setUploadOutcome(`Parse error: ${res.error || 'Invalid file'}`);
+      }
+    } catch (err: any) {
+      setUploadOutcome(`Upload error: ${err?.message || 'Could not parse file'}`);
+    } finally {
+      setUploadLoading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleExecuteParsedImport = async () => {
+    if (!uploadPreview?.validRecords?.length) return;
+    setUploadLoading(true);
+    try {
+      const res = await apiFetch('/directory/admin/import/execute', {
+        method: 'POST',
+        body: JSON.stringify({
+          entityType: uploadEntityType,
+          records: uploadPreview.validRecords,
+        }),
+      });
+      if (res.success) {
+        const ins = res.outcome?.inserted ?? res.inserted ?? 0;
+        const upd = res.outcome?.updated ?? res.updated ?? 0;
+        const iss = res.outcome?.issuesRecorded ?? res.issuesRecorded ?? 0;
+        setUploadOutcome(`Imported cleanly — Inserted: ${ins}, Updated: ${upd}, Flagged: ${iss}`);
+        setUploadPreview(null);
+        loadDirectoryData();
+      } else {
+        setUploadOutcome(`Import failed: ${res.error || 'Unknown error'}`);
+      }
+    } catch (err: any) {
+      setUploadOutcome(`Import failed: ${err?.message || 'Request failed'}`);
+    } finally {
+      setUploadLoading(false);
+    }
+  };
+
+  const handleExportDownload = async (format: 'csv' | 'json') => {
+    try {
+      const data = await apiFetch(`/directory/admin/export?format=${format}`);
+      const content = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+      const blob = new Blob([content], { type: format === 'csv' ? 'text/csv' : 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `nagpur_district_directory.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Export failed:', err);
     }
   };
 
@@ -117,6 +240,20 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
       }
     } catch (err) {
       console.error('Failed to resolve issue:', err);
+    }
+  };
+
+  const handleIgnoreIssue = async (issueId: string) => {
+    try {
+      const res = await apiFetch(`/directory/admin/review-issues/${issueId}/ignore`, {
+        method: 'PUT',
+        body: JSON.stringify({ ignoreReason: 'Dismissed by Super-Admin after review' }),
+      });
+      if (res.success) {
+        setReviewIssues((prev) => prev.filter((i) => i.id !== issueId));
+      }
+    } catch (err) {
+      console.error('Failed to ignore issue:', err);
     }
   };
 
@@ -168,95 +305,158 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
         </button>
       </div>
 
-      {/* Metrics Row */}
+      {/* Critical Integrity & Separation Notice */}
+      <div className="bg-slate-900/90 border border-teal-500/30 rounded-xl p-4 shadow-sm">
+        <div className="flex items-center gap-2 mb-2">
+          <ShieldAlert className="w-4 h-4 text-teal-400" />
+          <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider">
+            Operational Safety &amp; Conceptual Separation Protocols
+          </h3>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-2xs text-slate-400">
+          <div className="bg-slate-800/60 p-2.5 rounded-lg border border-slate-700/50">
+            <span className="font-bold text-blue-400 block mb-0.5">1. Hospital Directory ≠ Live ER Beds</span>
+            Directory facilities are catalog listings. Real-time ICU/Oxygen bed capacity and emergency admissions are exposed ONLY when linked to an active, authenticated LifeLink Partner Hospital.
+          </div>
+          <div className="bg-slate-800/60 p-2.5 rounded-lg border border-slate-700/50">
+            <span className="font-bold text-rose-400 block mb-0.5">2. Doctor Registry ≠ Live Appointment Slots</span>
+            Doctor listings from Maharashtra Medical Council (MMC) provide verified credentials. Direct patient booking is disabled until the partner hospital publishes official live OPD schedules.
+          </div>
+          <div className="bg-slate-800/60 p-2.5 rounded-lg border border-slate-700/50">
+            <span className="font-bold text-indigo-400 block mb-0.5">3. Ambulance Listing ≠ Live GPS Telemetry</span>
+            Registered ambulance operators represent dispatch contacts. Live real-time GPS tracking and emergency SOS dispatch are offered exclusively to GPS-connected, verified drivers on duty.
+          </div>
+        </div>
+      </div>
+
+      {/* Metrics Row — Nagpur District Data Coverage Control Centre */}
       {summary && (
-        <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-            <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
-              <Building2 className="w-3.5 h-3.5 text-blue-400" /> Total Facilities
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+              <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
+                <Building2 className="w-3.5 h-3.5 text-blue-400" /> Total Facilities
+              </div>
+              <div className="text-xl font-black text-slate-100 mt-1">{summary.totalFacilities ?? 0}</div>
+              <div className="text-3xs text-slate-500 mt-0.5">
+                Govt: {summary.governmentHospitalsCount ?? 0} • Pvt: {summary.privateHospitalsCount ?? 0}
+              </div>
             </div>
-            <div className="text-xl font-black text-slate-100 mt-1">{summary.totalFacilities}</div>
-            <div className="text-3xs text-slate-500 mt-0.5">Nagpur City & District</div>
-          </div>
 
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-            <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> Verified
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+              <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
+                <MapPin className="w-3.5 h-3.5 text-teal-400" /> Rural PHCs &amp; CHCs
+              </div>
+              <div className="text-xl font-black text-teal-400 mt-1">
+                {(summary.phcCount ?? 0) + (summary.chcCount ?? 0)}
+              </div>
+              <div className="text-3xs text-slate-500 mt-0.5">
+                PHCs: {summary.phcCount ?? 0} • CHCs: {summary.chcCount ?? 0}
+              </div>
             </div>
-            <div className="text-xl font-black text-emerald-400 mt-1">{summary.verifiedFacilities}</div>
-            <div className="text-3xs text-slate-500 mt-0.5">Public records checked</div>
-          </div>
 
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-            <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
-              <LinkIcon className="w-3.5 h-3.5 text-teal-400" /> LifeLink Partners
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+              <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
+                <Stethoscope className="w-3.5 h-3.5 text-rose-400" /> Doctors &amp; MOs
+              </div>
+              <div className="text-xl font-black text-rose-400 mt-1">{summary.totalDoctors ?? 0}</div>
+              <div className="text-3xs text-slate-500 mt-0.5">
+                Clinics/NH: {(summary.clinicsCount ?? 0) + (summary.nursingHomesCount ?? 0)} • Labs: {summary.diagnosticCentresCount ?? 0}
+              </div>
             </div>
-            <div className="text-xl font-black text-teal-400 mt-1">{summary.linkedFacilities}</div>
-            <div className="text-3xs text-slate-500 mt-0.5">Live bed floor active</div>
-          </div>
 
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-            <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
-              <ExternalLink className="w-3.5 h-3.5 text-amber-400" /> Unlinked Directory
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+              <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
+                <Ambulance className="w-3.5 h-3.5 text-indigo-400" /> Ambulances
+              </div>
+              <div className="text-xl font-black text-indigo-400 mt-1">{summary.totalAmbulanceProviders ?? summary.totalAmbulanceServices ?? 0}</div>
+              <div className="text-3xs text-slate-500 mt-0.5">
+                Registered Vehicles: {summary.registeredAmbulanceVehicles ?? 0}
+              </div>
             </div>
-            <div className="text-xl font-black text-amber-400 mt-1">{summary.unlinkedFacilities}</div>
-            <div className="text-3xs text-slate-500 mt-0.5">Public listings only</div>
-          </div>
 
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-            <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
-              <Ambulance className="w-3.5 h-3.5 text-indigo-400" /> Ambulance Services
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+              <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" /> Verified vs Pending
+              </div>
+              <div className="text-xl font-black text-emerald-400 mt-1">
+                {summary.verifiedRecords ?? summary.verifiedFacilities ?? 0} / {summary.pendingVerificationRecords ?? 0}
+              </div>
+              <div className="text-3xs text-slate-500 mt-0.5">
+                Linked Partners: {summary.linkedFacilities ?? 0}
+              </div>
             </div>
-            <div className="text-xl font-black text-indigo-400 mt-1">{summary.totalAmbulanceServices}</div>
-            <div className="text-3xs text-slate-500 mt-0.5">108/102/112 & private</div>
-          </div>
 
-          <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
-            <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
-              <AlertTriangle className="w-3.5 h-3.5 text-rose-400" /> Review Queue
+            <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl">
+              <div className="text-slate-400 text-xs font-medium flex items-center gap-1.5">
+                <MapIcon className="w-3.5 h-3.5 text-amber-400" /> 14-Taluka Coverage
+              </div>
+              <div className="text-xl font-black text-amber-400 mt-1">
+                {summary.talukasCoveredCount ?? 0} / {summary.totalTalukasCount ?? 14}
+              </div>
+              <div className="text-3xs text-slate-500 mt-0.5">
+                No GPS: {summary.missingCoordinates ?? 0} • No Phone: {summary.missingContactInfo ?? 0} • Dup: {summary.duplicateCandidates ?? 0}
+              </div>
             </div>
-            <div className="text-xl font-black text-rose-400 mt-1">{summary.openReviewIssues}</div>
-            <div className="text-3xs text-slate-500 mt-0.5">Requires audit</div>
           </div>
         </div>
       )}
 
       {/* Sub Navigation Tabs */}
-      <div className="flex border-b border-slate-800 gap-2">
+      <div className="flex flex-wrap border-b border-slate-800 gap-2">
         <button
           onClick={() => setSubTab('FACILITIES')}
-          className={`px-4 py-2 text-xs font-semibold rounded-t-lg transition flex items-center gap-2 ${
-            subTab === 'FACILITIES'
+          className={`px-4 py-2 text-xs font-semibold rounded-t-lg transition flex items-center gap-2 ${subTab === 'FACILITIES'
               ? 'bg-slate-800 text-emerald-400 border-t-2 border-emerald-400'
               : 'text-slate-400 hover:text-slate-200'
-          }`}
+            }`}
         >
           <Building2 className="w-4 h-4" />
-          Hospitals & Health Facilities ({facilities.length})
+          Hospitals &amp; Health Facilities ({facilities.length})
         </button>
 
         <button
           onClick={() => setSubTab('AMBULANCES')}
-          className={`px-4 py-2 text-xs font-semibold rounded-t-lg transition flex items-center gap-2 ${
-            subTab === 'AMBULANCES'
+          className={`px-4 py-2 text-xs font-semibold rounded-t-lg transition flex items-center gap-2 ${subTab === 'AMBULANCES'
               ? 'bg-slate-800 text-indigo-400 border-t-2 border-indigo-400'
               : 'text-slate-400 hover:text-slate-200'
-          }`}
+            }`}
         >
           <Ambulance className="w-4 h-4" />
           Ambulance Services ({ambulances.length})
         </button>
 
         <button
+          onClick={() => setSubTab('TALUKA_COVERAGE')}
+          className={`px-4 py-2 text-xs font-semibold rounded-t-lg transition flex items-center gap-2 ${subTab === 'TALUKA_COVERAGE'
+              ? 'bg-slate-800 text-teal-400 border-t-2 border-teal-400'
+              : 'text-slate-400 hover:text-slate-200'
+            }`}
+        >
+          <MapIcon className="w-4 h-4" />
+          14-Taluka Matrix ({summary?.talukasCoveredCount ?? 0}/14)
+        </button>
+
+        <button
+          onClick={() => setSubTab('DATA_SOURCES')}
+          className={`px-4 py-2 text-xs font-semibold rounded-t-lg transition flex items-center gap-2 ${subTab === 'DATA_SOURCES'
+              ? 'bg-slate-800 text-sky-400 border-t-2 border-sky-400'
+              : 'text-slate-400 hover:text-slate-200'
+            }`}
+        >
+          <Database className="w-4 h-4" />
+          Sources &amp; Import Logs ({dataSources.length})
+        </button>
+
+        <button
           onClick={() => setSubTab('IMPORT_REVIEW')}
-          className={`px-4 py-2 text-xs font-semibold rounded-t-lg transition flex items-center gap-2 ${
-            subTab === 'IMPORT_REVIEW'
+          className={`px-4 py-2 text-xs font-semibold rounded-t-lg transition flex items-center gap-2 ${subTab === 'IMPORT_REVIEW'
               ? 'bg-slate-800 text-amber-400 border-t-2 border-amber-400'
               : 'text-slate-400 hover:text-slate-200'
-          }`}
+            }`}
         >
           <Upload className="w-4 h-4" />
-          Import & Review Queue ({reviewIssues.length})
+          Import, Export &amp; Review ({reviewIssues.length})
         </button>
       </div>
 
@@ -370,11 +570,10 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
 
                         <td className="py-3 px-4">
                           <span
-                            className={`inline-block text-3xs font-bold px-2 py-0.5 rounded ${
-                              fac.verificationStatus === 'VERIFIED'
+                            className={`inline-block text-3xs font-bold px-2 py-0.5 rounded ${fac.verificationStatus === 'VERIFIED'
                                 ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
                                 : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                            }`}
+                              }`}
                           >
                             {fac.verificationStatus}
                           </span>
@@ -512,9 +711,306 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
         </div>
       )}
 
-      {/* SUB-TAB 3: IMPORT & REVIEW QUEUE */}
+      {/* SUB-TAB 3: 14-TALUKA DISTRICT COVERAGE MATRIX */}
+      {subTab === 'TALUKA_COVERAGE' && (
+        <div className="space-y-4">
+          <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <MapIcon className="w-4 h-4 text-teal-400" /> Nagpur District 14-Taluka Data Coverage Matrix
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Formula: {summary?.completenessFormula || 'Average % across present record fields: geocoded coordinates (35%), verified contact phone (35%), verified status (30%).'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleTriggerMultiSourceSync}
+                disabled={sourceSyncLoading}
+                className="bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold px-4 py-2 rounded-lg flex items-center gap-2 transition disabled:opacity-50"
+              >
+                <RotateCw className={`w-3.5 h-3.5 ${sourceSyncLoading ? 'animate-spin' : ''}`} />
+                {sourceSyncLoading ? 'Running Ingestion...' : 'Run Multi-Source District Sync'}
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="border-b border-slate-800 text-slate-400 uppercase text-[10px]">
+                  <tr>
+                    <th className="py-2 pr-3">Taluka</th>
+                    <th className="py-2 px-2">Scope</th>
+                    <th className="py-2 px-2">Total</th>
+                    <th className="py-2 px-2">Hospitals</th>
+                    <th className="py-2 px-2">PHC / CHC</th>
+                    <th className="py-2 px-2">Clinics / Other</th>
+                    <th className="py-2 px-2">Ambulances</th>
+                    <th className="py-2 px-2">Verified / Pending</th>
+                    <th className="py-2 px-2">Missing GPS</th>
+                    <th className="py-2 px-2">Missing Phone</th>
+                    <th className="py-2 px-2">Duplicates</th>
+                    <th className="py-2 pl-2">Completeness</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {(summary?.talukaCoverage || []).map((row: any) => (
+                    <tr key={row.taluka} className="hover:bg-slate-800/40">
+                      <td className="py-2.5 pr-3 font-semibold text-slate-100">{row.taluka}</td>
+                      <td className="py-2.5 px-2">
+                        <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-mono">
+                          {row.scope}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-2 font-bold text-slate-100">{row.totalFacilities}</td>
+                      <td className="py-2.5 px-2">{row.hospitals}</td>
+                      <td className="py-2.5 px-2 text-teal-400 font-semibold">{row.phcsAndChcs}</td>
+                      <td className="py-2.5 px-2">{row.clinicsLabsAndOther}</td>
+                      <td className="py-2.5 px-2 text-indigo-400 font-semibold">{row.ambulanceProviders}</td>
+                      <td className="py-2.5 px-2 font-mono text-[11px]">
+                        <span className="text-emerald-400 font-semibold">{row.verifiedCount}</span>
+                        <span className="text-slate-500"> / </span>
+                        <span className="text-amber-400 font-semibold">{row.unverifiedCount ?? Math.max(0, row.totalFacilities - row.verifiedCount)}</span>
+                      </td>
+                      <td className="py-2.5 px-2 font-mono text-[11px]">
+                        {(row.missingCoordinatesCount ?? Math.max(0, row.totalFacilities - row.geocodedCount)) > 0 ? (
+                          <span className="text-amber-400 font-semibold">{row.missingCoordinatesCount ?? Math.max(0, row.totalFacilities - row.geocodedCount)}</span>
+                        ) : (
+                          <span className="text-emerald-500 font-semibold">0</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 font-mono text-[11px]">
+                        {(row.missingPhoneCount ?? Math.max(0, row.totalFacilities - row.withPhoneCount)) > 0 ? (
+                          <span className="text-rose-400 font-semibold">{row.missingPhoneCount ?? Math.max(0, row.totalFacilities - row.withPhoneCount)}</span>
+                        ) : (
+                          <span className="text-emerald-500 font-semibold">0</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2 font-mono text-[11px]">
+                        {(row.duplicateCount || 0) > 0 ? (
+                          <span className="text-amber-400 font-semibold">{row.duplicateCount}</span>
+                        ) : (
+                          <span className="text-slate-500">0</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 pl-2">
+                        <span
+                          className={`px-2 py-0.5 rounded font-bold text-[10px] ${row.completenessPct >= 75
+                              ? 'bg-emerald-500/15 text-emerald-400'
+                              : row.completenessPct >= 40
+                                ? 'bg-amber-500/15 text-amber-400'
+                                : 'bg-rose-500/15 text-rose-400'
+                            }`}
+                        >
+                          {row.completenessPct}%
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 4: SOURCES & IMPORT LOGS */}
+      {subTab === 'DATA_SOURCES' && (
+        <div className="space-y-5">
+          <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <Database className="w-4 h-4 text-sky-400" /> Registered Authoritative Sources ({dataSources.length})
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Tracked provenance, license metadata, last retrieval timestamps, and automated sync controls.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleTriggerMultiSourceSync}
+                disabled={sourceSyncLoading}
+                className="bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold px-4 py-2 rounded-lg flex items-center gap-2 transition disabled:opacity-50"
+              >
+                <RotateCw className={`w-3.5 h-3.5 ${sourceSyncLoading ? 'animate-spin' : ''}`} />
+                {sourceSyncLoading ? 'Syncing Sources...' : 'Sync All District Sources'}
+              </button>
+            </div>
+
+            {sourceSyncReport && (
+              <div className="bg-slate-800/80 border border-slate-700 p-3 rounded-lg text-xs text-slate-200">
+                {sourceSyncReport.error
+                  ? `Sync Error: ${sourceSyncReport.error}`
+                  : `Sync complete — Talukas covered: ${sourceSyncReport.analytics?.talukasCoveredCount ?? '?'} / 14, Facilities: ${sourceSyncReport.analytics?.totalFacilities ?? '?'}, Doctors: ${sourceSyncReport.analytics?.totalDoctors ?? '?'}`}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              {dataSources.map((src: any) => (
+                <div
+                  key={src.id}
+                  className="bg-slate-800/50 border border-slate-700/60 p-3.5 rounded-lg flex flex-col md:flex-row justify-between gap-2"
+                >
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-bold text-slate-100">{src.sourceName}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-700 text-[10px] font-mono text-slate-300">
+                        {src.sourceType}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${src.ingestionStatus === 'COMPLETED'
+                            ? 'bg-emerald-500/20 text-emerald-400'
+                            : src.ingestionStatus === 'PARTIAL'
+                              ? 'bg-amber-500/20 text-amber-400'
+                              : 'bg-rose-500/20 text-rose-400'
+                          }`}
+                      >
+                        {src.ingestionStatus}
+                      </span>
+                    </div>
+                    <div className="text-3xs text-slate-400 mt-1">
+                      URL: {src.sourceUrl} • License: {src.license} • Retrieved: {src.retrievalDate ? new Date(src.retrievalDate).toLocaleString('en-IN') : 'Never'}
+                    </div>
+                    {src.lastError && <div className="text-3xs text-amber-400 mt-0.5">Note: {src.lastError}</div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl space-y-3">
+            <h3 className="text-sm font-bold text-slate-100">Import Run History ({importLogs.length})</h3>
+            <div className="space-y-2">
+              {importLogs.map((log: any) => (
+                <div
+                  key={log.id}
+                  className="bg-slate-800/50 border border-slate-700/60 p-3 rounded-lg flex flex-col md:flex-row justify-between items-start md:items-center gap-2"
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-slate-200">{log.sourceName || log.sourceId}</span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">
+                        {log.entityType}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${log.status === 'COMPLETED'
+                            ? 'bg-emerald-500/20 text-emerald-400'
+                            : log.status === 'PARTIAL'
+                              ? 'bg-amber-500/20 text-amber-400'
+                              : 'bg-rose-500/20 text-rose-400'
+                          }`}
+                      >
+                        {log.status}
+                      </span>
+                    </div>
+                    <div className="text-3xs text-slate-400 mt-1">
+                      Inserted: {log.importedCount} • Updated: {log.updatedCount} • Duplicates Flagged: {log.duplicateCount} • Rejected: {log.rejectedCount}
+                      {log.errorDetails ? ` • ${log.errorDetails}` : ''}
+                    </div>
+                  </div>
+                  {(log.status === 'FAILED' || log.status === 'PARTIAL') && (
+                    <button
+                      type="button"
+                      disabled={retryingLogId === log.id}
+                      onClick={() => handleRetryImportLog(log.id)}
+                      className="bg-sky-600 hover:bg-sky-500 text-white text-3xs font-semibold px-3 py-1.5 rounded transition shrink-0 disabled:opacity-50"
+                    >
+                      {retryingLogId === log.id ? 'Retrying...' : 'Retry Failed Source'}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SUB-TAB 5: IMPORT & REVIEW QUEUE */}
       {subTab === 'IMPORT_REVIEW' && (
         <div className="space-y-6">
+          {/* Bulk CSV / JSON Upload & Verified Export */}
+          <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-teal-400" /> Bulk CSV / JSON Dataset Upload &amp; Verified Export
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Upload CSV or JSON facility/ambulance rows for deduplication &amp; Nagpur bounding-box validation preview before commit, or export current catalog records.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleExportDownload('csv')}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" /> Export CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportDownload('json')}
+                  className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" /> Export JSON
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <select
+                value={uploadEntityType}
+                onChange={(e) => setUploadEntityType(e.target.value as 'FACILITY' | 'AMBULANCE' | 'DOCTOR')}
+                className="bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200"
+              >
+                <option value="FACILITY">Healthcare Facilities</option>
+                <option value="AMBULANCE">Ambulance Providers</option>
+                <option value="DOCTOR">Doctors &amp; Specialists</option>
+              </select>
+              <label className="bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold px-4 py-2 rounded-lg cursor-pointer transition">
+                {uploadLoading ? 'Parsing...' : 'Select .csv or .json File'}
+                <input
+                  type="file"
+                  accept=".csv,.json,text/csv,application/json"
+                  onChange={handleFileUploadPreview}
+                  className="hidden"
+                />
+              </label>
+            </div>
+
+            {uploadPreview && (
+              <div className="bg-slate-800/80 border border-slate-700 p-4 rounded-lg space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-slate-100">
+                    Validation Preview — Total: {uploadPreview.total} • Valid: {uploadPreview.validCount} • Duplicates: {uploadPreview.duplicateCount} • Errors: {uploadPreview.errorCount}
+                  </div>
+                  {uploadPreview.detectedSchema && (
+                    <span className="px-2 py-0.5 rounded bg-teal-500/20 text-teal-300 font-mono text-[10px]">
+                      Detected Schema: {uploadPreview.detectedSchema}
+                    </span>
+                  )}
+                </div>
+                {uploadPreview.validRecords?.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={uploadLoading}
+                    onClick={handleExecuteParsedImport}
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold px-4 py-2 rounded-lg transition disabled:opacity-50"
+                  >
+                    Commit {uploadPreview.validRecords.length} Validated Record(s)
+                  </button>
+                )}
+              </div>
+            )}
+
+            {uploadOutcome && (
+              <div className="bg-slate-800/80 border border-slate-700 p-3 rounded-lg text-xs text-emerald-300">
+                {uploadOutcome}
+              </div>
+            )}
+          </div>
+
           {/* Pre-Bundled Dataset Ingestion */}
           <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl space-y-4">
             <div className="flex items-center justify-between">
@@ -552,52 +1048,93 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
 
           {/* Open Review Issues List */}
           <div className="bg-slate-900 border border-slate-800 p-5 rounded-xl space-y-4">
-            <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-amber-400" /> Flagged Records & Review Issues ({reviewIssues.length})
-            </h3>
-            <p className="text-xs text-slate-400">
-              The following facilities or services were flagged by automated duplicate detection, boundary validation, or citizen feedback reports.
-            </p>
-
-            {reviewIssues.length === 0 ? (
-              <div className="text-center py-6 text-xs text-slate-500">
-                ✓ No open review issues in queue. All directory records conform to quality benchmarks.
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-amber-400" /> Flagged Records &amp; Quality Review Queue ({reviewIssues.length})
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  The following facilities, ambulance providers, or doctors were flagged by boundary validation, phone syntax check, or duplicate collision detection.
+                </p>
               </div>
-            ) : (
-              <div className="space-y-2">
-                {reviewIssues.map((issue) => (
-                  <div
-                    key={issue.id}
-                    className="bg-slate-800/50 border border-slate-700/60 p-3.5 rounded-lg flex flex-col md:flex-row justify-between items-start md:items-center gap-3"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`text-3xs font-bold px-1.5 py-0.5 rounded ${
-                            issue.severity === 'HIGH'
-                              ? 'bg-rose-500/20 text-rose-400'
-                              : 'bg-amber-500/20 text-amber-400'
-                          }`}
-                        >
-                          {issue.issueType}
-                        </span>
-                        <span className="text-xs font-semibold text-slate-200">{issue.description}</span>
-                      </div>
-                      <div className="text-3xs text-slate-500 mt-1">
-                        Reported by: {issue.reportedBy || 'System Validator'} • Created: {new Date(issue.createdAt).toLocaleString('en-IN')}
-                      </div>
-                    </div>
 
-                    <button
-                      onClick={() => handleResolveIssue(issue.id)}
-                      className="bg-slate-700 hover:bg-slate-600 text-slate-200 text-3xs font-semibold px-3 py-1.5 rounded transition shrink-0"
-                    >
-                      Resolve & Clear
-                    </button>
-                  </div>
+              {/* Filter Pills */}
+              <div className="flex flex-wrap items-center gap-1.5 text-3xs">
+                {['ALL', 'MISSING_COORDINATES', 'POTENTIAL_DUPLICATE', 'INVALID_PHONE'].map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setIssueTypeFilter(f)}
+                    className={`px-2.5 py-1 rounded-full font-medium transition ${issueTypeFilter === f
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                        : 'bg-slate-800 text-slate-400 hover:text-slate-200 border border-slate-700/60'
+                      }`}
+                  >
+                    {f.replace(/_/g, ' ')}
+                  </button>
                 ))}
               </div>
-            )}
+            </div>
+
+            {(() => {
+              const filteredIssues = reviewIssues.filter(
+                (i) => issueTypeFilter === 'ALL' || i.issueType === issueTypeFilter
+              );
+
+              if (filteredIssues.length === 0) {
+                return (
+                  <div className="text-center py-6 text-xs text-slate-500">
+                    ✓ No review issues matching this filter. Directory records conform to quality benchmarks.
+                  </div>
+                );
+              }
+
+              return (
+                <div className="space-y-2">
+                  {filteredIssues.map((issue) => (
+                    <div
+                      key={issue.id}
+                      className="bg-slate-800/50 border border-slate-700/60 p-3.5 rounded-lg flex flex-col md:flex-row justify-between items-start md:items-center gap-3"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={`text-3xs font-bold px-1.5 py-0.5 rounded ${issue.severity === 'HIGH'
+                                ? 'bg-rose-500/20 text-rose-400'
+                                : 'bg-amber-500/20 text-amber-400'
+                              }`}
+                          >
+                            {issue.issueType}
+                          </span>
+                          <span className="text-3xs font-mono text-slate-400">[{issue.entityType || 'FACILITY'}]</span>
+                          <span className="text-xs font-semibold text-slate-200">{issue.description}</span>
+                        </div>
+                        <div className="text-3xs text-slate-500 mt-1">
+                          Reported by: {issue.reportedBy || 'System Validator'} • Created: {new Date(issue.createdAt).toLocaleString('en-IN')}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleIgnoreIssue(issue.id)}
+                          className="bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-300 text-3xs font-semibold px-2.5 py-1.5 rounded transition border border-slate-700"
+                        >
+                          Dismiss / Ignore
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResolveIssue(issue.id)}
+                          className="bg-emerald-600 hover:bg-emerald-500 text-white text-3xs font-semibold px-3 py-1.5 rounded transition"
+                        >
+                          Resolve &amp; Approve
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -631,9 +1168,8 @@ export const NagpurDirectoryManagement: React.FC<NagpurDirectoryManagementProps>
 
             {linkMessage && (
               <div
-                className={`p-2.5 rounded-lg text-xs font-medium ${
-                  linkMessage.startsWith('Error') ? 'bg-rose-500/10 text-rose-400' : 'bg-emerald-500/10 text-emerald-400'
-                }`}
+                className={`p-2.5 rounded-lg text-xs font-medium ${linkMessage.startsWith('Error') ? 'bg-rose-500/10 text-rose-400' : 'bg-emerald-500/10 text-emerald-400'
+                  }`}
               >
                 {linkMessage}
               </div>

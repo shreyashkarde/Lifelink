@@ -65,17 +65,24 @@ export const SocketProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       },
     });
 
+    let hasConnectedOnce = false;
+
     newSocket.on('connect', () => {
+      const isReconnect = hasConnectedOnce;
+      hasConnectedOnce = true;
       setConnected(true);
       setIsReconnecting(false);
       setReconnectAttempt(0);
       setLastConnectedAt(Date.now());
       recordLastSyncTimestamp('socket:connect');
       registerUser(newSocket, user);
-      console.log('Socket.IO safely connected to LifeLink backend');
+      console.log(isReconnect ? 'Socket.IO reconnected to LifeLink backend' : 'Socket.IO safely connected to LifeLink backend');
+      if (isReconnect) {
+        window.dispatchEvent(new CustomEvent('lifelink:reconnected', { detail: { via: 'connect' } }));
+      }
     });
 
-    newSocket.on('reconnect', (attemptNumber) => {
+    newSocket.io.on('reconnect', (attemptNumber) => {
       setConnected(true);
       setIsReconnecting(false);
       setReconnectAttempt(0);

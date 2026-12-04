@@ -27,16 +27,23 @@ import { MEDICAL_SPECIALIZATIONS } from '../../constants/specializations';
 
 interface BookAppointmentSectionProps {
   apiFetch: (url: string, options?: any) => Promise<any>;
-  patientLat?: number;
-  patientLng?: number;
+  patientLat?: number | null;
+  patientLng?: number | null;
+  initialHospitalSearch?: string;
+  initialDoctorSearch?: string;
+  initialBrowseMode?: 'BY_HOSPITAL' | 'DISTRICT_DOCTORS';
 }
 
 export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
   apiFetch,
   patientLat,
   patientLng,
+  initialHospitalSearch = '',
+  initialDoctorSearch = '',
+  initialBrowseMode = 'BY_HOSPITAL',
 }) => {
   // Geolocation & Hospital state
+  const [browseMode, setBrowseMode] = useState<'BY_HOSPITAL' | 'DISTRICT_DOCTORS'>(initialBrowseMode);
   const [userCoords, setUserCoords] = useState<{ lat: number; lng: number } | null>(
     patientLat && patientLng ? { lat: patientLat, lng: patientLng } : null
   );
@@ -44,9 +51,40 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
   const [locating, setLocating] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [hospitals, setHospitals] = useState<any[]>([]);
+  const [totalHospitalsCount, setTotalHospitalsCount] = useState(0);
   const [loadingHospitals, setLoadingHospitals] = useState(false);
-  const [hospitalSearch, setHospitalSearch] = useState('');
+  const [hospitalError, setHospitalError] = useState<string | null>(null);
+  const [hospitalSearch, setHospitalSearch] = useState(initialHospitalSearch);
   const [selectedHospital, setSelectedHospital] = useState<any | null>(null);
+
+  // District-wide Doctor Directory (All 14 Talukas & Multi-City Expansion) state
+  const NAGPUR_TALUKAS = [
+    'ALL', 'Nagpur Urban', 'Nagpur Rural', 'Kamptee', 'Hingna', 'Kalmeshwar',
+    'Katol', 'Narkhed', 'Saoner', 'Parseoni', 'Ramtek', 'Mouda', 'Umred', 'Kuhi', 'Bhiwapur',
+  ];
+  const SUPPORTED_CITIES = [
+    { id: 'Nagpur', label: 'Nagpur (Pilot City)' },
+    { id: 'Mumbai', label: 'Mumbai' },
+    { id: 'Pune', label: 'Pune' },
+    { id: 'Delhi', label: 'Delhi NCR' },
+    { id: 'Bengaluru', label: 'Bengaluru' },
+    { id: 'ALL', label: 'All Cities' },
+  ];
+  const [selectedCity, setSelectedCity] = useState('Nagpur');
+  const [verifiedOnlyFilter, setVerifiedOnlyFilter] = useState(false);
+  const [sortByFilter, setSortByFilter] = useState('verified_first');
+  const [districtDoctors, setDistrictDoctors] = useState<any[]>([]);
+  const [loadingDistrictDoctors, setLoadingDistrictDoctors] = useState(false);
+  const [districtSearch, setDistrictSearch] = useState(initialDoctorSearch);
+  const [districtTehsil, setDistrictTehsil] = useState('ALL');
+  const [districtSpecialty, setDistrictSpecialty] = useState('ALL');
+  const [districtPage, setDistrictPage] = useState(1);
+  const [districtTotal, setDistrictTotal] = useState(0);
+  const [districtTotalPages, setDistrictTotalPages] = useState(1);
+
+  // Doctor Profile Inspection Modal state
+  const [inspectedDoctor, setInspectedDoctor] = useState<any | null>(null);
+  const [loadingDoctorProfile, setLoadingDoctorProfile] = useState(false);
 
   // Doctor & Specialization state
   const [specializationFilter, setSpecializationFilter] = useState<string>('ALL');
@@ -99,6 +137,43 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
     fetchMyAppointments();
   }, []);
 
+  useEffect(() => {
+    if (initialHospitalSearch && initialHospitalSearch.trim()) {
+      const normalized = initialHospitalSearch.trim();
+      setHospitalSearch(normalized);
+      fetchHospitals(userCoords?.lat ?? null, userCoords?.lng ?? null, normalized);
+    }
+  }, [initialHospitalSearch]);
+
+  useEffect(() => {
+    if (initialBrowseMode) {
+      setBrowseMode(initialBrowseMode);
+    }
+  }, [initialBrowseMode]);
+
+  useEffect(() => {
+    if (initialDoctorSearch && initialDoctorSearch.trim()) {
+      setDistrictSearch(initialDoctorSearch.trim());
+      setDistrictPage(1);
+      setBrowseMode('DISTRICT_DOCTORS');
+    }
+  }, [initialDoctorSearch]);
+
+  const openDoctorProfile = async (doc: any) => {
+    setInspectedDoctor(doc);
+    setLoadingDoctorProfile(true);
+    try {
+      const detail = await apiFetch(`/doctors/${doc.id}`);
+      if (detail && detail.id) {
+        setInspectedDoctor((prev: any) => (prev?.id === doc.id ? { ...prev, ...detail } : prev));
+      }
+    } catch {
+      // Keep base doctor summary if detail call fails
+    } finally {
+      setLoadingDoctorProfile(false);
+    }
+  };
+
   const requestUserLocation = () => {
     if (!navigator.geolocation) {
       setGeoDenied(true);
@@ -128,23 +203,43 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
   // 2. Fetch Nearby Hospitals
   const fetchHospitals = async (lat: number | null, lng: number | null, searchStr: string) => {
     setLoadingHospitals(true);
+    setHospitalError(null);
     try {
-      let query = '';
+      const trimmedSearch = searchStr.trim();
+      const params = new URLSearchParams();
       if (lat !== null && lng !== null) {
-        query += `lat=${lat}&lng=${lng}&radius=15`;
+        params.set('lat', String(lat));
+        params.set('lng', String(lng));
+        params.set('radius', '35');
       }
-      if (searchStr.trim()) {
-        query += (query ? '&' : '') + `search=${encodeURIComponent(searchStr.trim())}`;
+      if (trimmedSearch) {
+        params.set('search', trimmedSearch);
       }
 
-      const res = await apiFetch(`/hospitals/nearby?${query}`);
-      const list = res.hospitals || [];
+      const queryString = params.toString();
+      const res = await apiFetch(`/hospitals/nearby${queryString ? `?${queryString}` : ''}`);
+      if (!res || res.success === false) {
+        throw new Error(res?.message || 'Unable to load directory');
+      }
+      const list = Array.isArray(res.hospitals) ? res.hospitals : [];
+      const totalCount = typeof res.total === 'number' ? res.total : list.length;
       setHospitals(list);
-      if (list.length > 0 && !selectedHospital) {
+      setTotalHospitalsCount(totalCount);
+
+      if (trimmedSearch) {
+        if (list.length > 0 && (!selectedHospital || !list.some((h: any) => h.id === selectedHospital.id))) {
+          setSelectedHospital(list[0]);
+        } else if (list.length === 0) {
+          setSelectedHospital(null);
+        }
+      } else if (list.length > 0 && !selectedHospital) {
         setSelectedHospital(list[0]);
       }
     } catch (err: any) {
       console.error('Failed to load nearby hospitals:', err);
+      setHospitals([]);
+      setTotalHospitalsCount(0);
+      setHospitalError(err?.message || 'Unable to load hospital directory from server.');
     } finally {
       setLoadingHospitals(false);
     }
@@ -175,6 +270,81 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
       fetchDoctors(selectedHospital.id, specializationFilter);
     }
   }, [selectedHospital, specializationFilter]);
+
+  const fetchDistrictDoctors = async (
+    targetPage = districtPage,
+    targetSearch = districtSearch,
+    targetTehsil = districtTehsil,
+    targetSpec = districtSpecialty,
+    targetCity = selectedCity,
+    targetVerifiedOnly = verifiedOnlyFilter,
+    targetSortBy = sortByFilter
+  ) => {
+    setLoadingDistrictDoctors(true);
+    try {
+      const params = new URLSearchParams({
+        paginated: 'true',
+        page: String(targetPage),
+        limit: '24',
+        sortBy: targetSortBy,
+      });
+      if (targetSearch.trim()) params.set('search', targetSearch.trim());
+      if (targetTehsil !== 'ALL') params.set('tehsil', targetTehsil);
+      if (targetSpec !== 'ALL') params.set('specialization', targetSpec);
+      if (targetCity !== 'ALL') params.set('city', targetCity);
+      if (targetVerifiedOnly) params.set('verifiedOnly', 'true');
+      if (userCoords?.lat && userCoords?.lng) {
+        params.set('lat', String(userCoords.lat));
+        params.set('lng', String(userCoords.lng));
+      }
+      const data = await apiFetch(`/doctors?${params.toString()}`);
+      if (data && Array.isArray(data.doctors || data.data)) {
+        const list = data.doctors || data.data;
+        setDistrictDoctors(list);
+        const total = data.meta?.total ?? data.total ?? list.length;
+        const totalPages = data.meta?.totalPages ?? data.totalPages ?? 1;
+        setDistrictTotal(typeof total === 'number' ? total : list.length);
+        setDistrictTotalPages(typeof totalPages === 'number' ? Math.max(1, totalPages) : 1);
+      } else if (Array.isArray(data)) {
+        setDistrictDoctors(data);
+        setDistrictTotal(data.length);
+        setDistrictTotalPages(1);
+      } else {
+        setDistrictDoctors([]);
+        setDistrictTotal(0);
+        setDistrictTotalPages(1);
+      }
+    } catch (err) {
+      console.error('Failed to load district doctors:', err);
+      setDistrictDoctors([]);
+    } finally {
+      setLoadingDistrictDoctors(false);
+    }
+  };
+
+  useEffect(() => {
+    if (browseMode === 'DISTRICT_DOCTORS') {
+      fetchDistrictDoctors(
+        districtPage,
+        districtSearch,
+        districtTehsil,
+        districtSpecialty,
+        selectedCity,
+        verifiedOnlyFilter,
+        sortByFilter
+      );
+    }
+  }, [
+    browseMode,
+    districtPage,
+    districtTehsil,
+    districtSpecialty,
+    selectedCity,
+    verifiedOnlyFilter,
+    sortByFilter,
+    userCoords?.lat,
+    userCoords?.lng,
+  ]);
 
   const fetchDoctors = async (hospitalId: string, spec: string) => {
     setLoadingDoctors(true);
@@ -439,8 +609,32 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
               </h2>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Select nearby hospital, choose your specialist, pick an hourly slot, and receive your priority OPD token.
+              Select a medical center or search doctors across all 14 Nagpur district talukas.
             </p>
+            <div className="flex flex-wrap items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setBrowseMode('BY_HOSPITAL')}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                  browseMode === 'BY_HOSPITAL'
+                    ? 'bg-rose-600 text-white shadow-sm'
+                    : 'bg-gray-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-800'
+                }`}
+              >
+                Book by Hospital
+              </button>
+              <button
+                type="button"
+                onClick={() => setBrowseMode('DISTRICT_DOCTORS')}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                  browseMode === 'DISTRICT_DOCTORS'
+                    ? 'bg-rose-600 text-white shadow-sm'
+                    : 'bg-gray-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-gray-200 dark:hover:bg-slate-800'
+                }`}
+              >
+                All District Doctors (14 Talukas)
+              </button>
+            </div>
           </div>
 
           {/* Geolocation & Unified Refresh Directory Button */}
@@ -457,8 +651,13 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
               </span>
             )}
             <button
-              onClick={handleRefreshAll}
-              disabled={refreshing || loadingHospitals || loadingDoctors}
+              onClick={() => {
+                handleRefreshAll();
+                if (browseMode === 'DISTRICT_DOCTORS') {
+                  fetchDistrictDoctors(1, districtSearch, districtTehsil, districtSpecialty);
+                }
+              }}
+              disabled={refreshing || loadingHospitals || loadingDoctors || loadingDistrictDoctors}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-gray-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-gray-50 dark:hover:bg-slate-900 transition-colors cursor-pointer text-xs font-bold"
               title="Reload all hospital records and doctor directories from backend"
             >
@@ -468,45 +667,369 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
           </div>
         </div>
 
-        {/* Search Bar for Hospital Fallback */}
-        <div className="mt-6 flex gap-2">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              placeholder="Search hospital by name, alias (e.g. Alexis, Max), locality, or specialty..."
-              value={hospitalSearch}
-              onChange={(e) => setHospitalSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  fetchHospitals(
-                    userCoords?.lat || null,
-                    userCoords?.lng || null,
-                    hospitalSearch
-                  );
-                }
-              }}
-              className="w-full pl-10 pr-4 py-3 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-rose-500 transition-colors"
-            />
+        {/* Search Bar for Hospital Fallback or District Doctor Directory */}
+        {browseMode === 'BY_HOSPITAL' ? (
+          <div className="mt-6 flex gap-2">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Search hospital by name, alias (e.g. Alexis, Max), locality, or specialty..."
+                value={hospitalSearch}
+                onChange={(e) => setHospitalSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    fetchHospitals(
+                      userCoords?.lat ?? null,
+                      userCoords?.lng ?? null,
+                      hospitalSearch
+                    );
+                  }
+                }}
+                className="w-full pl-10 pr-10 py-3 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-rose-500 transition-colors"
+              />
+              {hospitalSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHospitalSearch('');
+                    fetchHospitals(userCoords?.lat ?? null, userCoords?.lng ?? null, '');
+                  }}
+                  aria-label="Clear hospital search"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                fetchHospitals(
+                  userCoords?.lat ?? null,
+                  userCoords?.lng ?? null,
+                  hospitalSearch
+                )
+              }
+              className="px-6 py-3 bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white rounded-2xl text-xs font-bold transition-colors cursor-pointer"
+            >
+              Search
+            </button>
           </div>
-          <button
-            onClick={() =>
-              fetchHospitals(
-                userCoords?.lat || null,
-                userCoords?.lng || null,
-                hospitalSearch
-              )
-            }
-            className="px-6 py-3 bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white rounded-2xl text-xs font-bold transition-colors cursor-pointer"
-          >
-            Search
-          </button>
-        </div>
+        ) : (
+          <div className="mt-6 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
+              <div className="relative md:col-span-2">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Search doctors by name, specialty, registration (e.g. Dr. Rajesh, Cardiology, MMC)..."
+                  value={districtSearch}
+                  onChange={(e) => setDistrictSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      setDistrictPage(1);
+                      fetchDistrictDoctors(1, districtSearch, districtTehsil, districtSpecialty, selectedCity, verifiedOnlyFilter, sortByFilter);
+                    }
+                  }}
+                  className="w-full pl-10 pr-4 py-3 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-rose-500 transition-colors"
+                />
+              </div>
+
+              {/* City Selection (Nagpur pilot + Expansion to Indian cities) */}
+              <select
+                value={selectedCity}
+                onChange={(e) => {
+                  setSelectedCity(e.target.value);
+                  setDistrictPage(1);
+                }}
+                className="px-3.5 py-3 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-rose-500"
+              >
+                {SUPPORTED_CITIES.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+
+              {/* Tehsil / Taluka Selection */}
+              <select
+                value={districtTehsil}
+                onChange={(e) => {
+                  setDistrictTehsil(e.target.value);
+                  setDistrictPage(1);
+                }}
+                className="px-3.5 py-3 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-2xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-rose-500"
+              >
+                {NAGPUR_TALUKAS.map((t) => (
+                  <option key={t} value={t}>
+                    {t === 'ALL' ? 'All 14 Talukas' : t}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Sub-toolbar: Specialty, Verified Only Toggle, Sort By, Search Button */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-2 flex-1">
+                <select
+                  value={districtSpecialty}
+                  onChange={(e) => {
+                    setDistrictSpecialty(e.target.value);
+                    setDistrictPage(1);
+                  }}
+                  className="px-3 py-2 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-rose-500"
+                >
+                  <option value="ALL">All Specialties</option>
+                  {MEDICAL_SPECIALIZATIONS.map((spec) => (
+                    <option key={spec} value={spec}>
+                      {spec}
+                    </option>
+                  ))}
+                </select>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVerifiedOnlyFilter(!verifiedOnlyFilter);
+                    setDistrictPage(1);
+                  }}
+                  className={`px-3 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer border ${
+                    verifiedOnlyFilter
+                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                      : 'bg-gray-50 dark:bg-slate-900 border-gray-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-emerald-500/50'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Verified Doctors Only</span>
+                </button>
+
+                <div className="flex items-center gap-1 text-xs">
+                  <span className="text-2xs font-bold text-slate-400 uppercase tracking-wider hidden sm:inline">Sort:</span>
+                  <select
+                    value={sortByFilter}
+                    onChange={(e) => {
+                      setSortByFilter(e.target.value);
+                      setDistrictPage(1);
+                    }}
+                    className="px-3 py-2 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-rose-500"
+                  >
+                    <option value="verified_first">Prioritize Verified</option>
+                    <option value="experience_desc">Experience: High to Low</option>
+                    <option value="fee_asc">Consultation Fee: Low to High</option>
+                    <option value="fee_desc">Consultation Fee: High to Low</option>
+                    {userCoords && <option value="distance">Nearest Distance</option>}
+                    <option value="name_asc">Name: A to Z</option>
+                  </select>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDistrictPage(1);
+                  fetchDistrictDoctors(1, districtSearch, districtTehsil, districtSpecialty, selectedCity, verifiedOnlyFilter, sortByFilter);
+                }}
+                className="px-5 py-2 bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
+              >
+                Find Doctors
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
+      {browseMode === 'DISTRICT_DOCTORS' && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
+              <Stethoscope className="w-4 h-4 text-rose-500" />
+              <span>Doctor Discovery &amp; Appointment Scheduling ({selectedCity === 'ALL' ? 'All Locations' : selectedCity})</span>
+            </h3>
+            <span className="text-3xs text-slate-400 font-medium">
+              Showing page {districtPage} of {districtTotalPages} ({districtTotal} record{districtTotal !== 1 ? 's' : ''})
+            </span>
+          </div>
+
+          {loadingDistrictDoctors ? (
+            <div className="py-10 text-center text-xs text-slate-400">Loading verified doctors...</div>
+          ) : districtDoctors.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-400 bg-white dark:bg-slate-950 rounded-2xl border border-gray-200 dark:border-slate-800 p-6">
+              No doctors matched your search filters. Try clearing filters or selecting another city.
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {districtDoctors.map((doc) => {
+                  const isPublic =
+                    doc.bookingEnabled === false ||
+                    doc.verificationStatus === 'PUBLIC_DIRECTORY_LISTED' ||
+                    doc.verificationStatus === 'IMPORTED_SOURCE_FOUND';
+                  const directPhone = doc.publiclyListedContact || doc.contactPhone;
+                  const isVerifiedDoc = doc.isVerified ?? (!isPublic);
+
+                  return (
+                    <div
+                      key={doc.id}
+                      onClick={() => {
+                        setSelectedDoctor(doc);
+                        if (doc.hospital) setSelectedHospital(doc.hospital);
+                      }}
+                      className={`p-5 rounded-3xl border transition-all cursor-pointer flex flex-col justify-between space-y-3 ${
+                        selectedDoctor?.id === doc.id
+                          ? 'bg-rose-50/50 dark:bg-rose-950/20 border-rose-500 shadow-md shadow-rose-500/10'
+                          : 'bg-white dark:bg-slate-950 border-gray-200 dark:border-slate-800 hover:border-gray-300 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h4 className="font-bold text-sm text-slate-900 dark:text-white truncate">{doc.name}</h4>
+                            <p className="text-3xs text-slate-500 dark:text-slate-400 truncate">
+                              {doc.designation || 'Medical Practitioner'}
+                            </p>
+                          </div>
+                          {isVerifiedDoc ? (
+                            <span className="px-2 py-0.5 rounded text-[9px] font-bold shrink-0 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
+                              <ShieldCheck className="w-2.5 h-2.5" />
+                              MMC Verified
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded text-[9px] font-bold shrink-0 bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
+                              Public Listing
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          <span className="px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-600 dark:text-rose-400 text-[10px] font-black uppercase tracking-wider">
+                            {doc.specialization || 'General Medicine'}
+                          </span>
+                          {(doc.tehsil || doc.hospital?.tehsil || doc.city || doc.hospital?.city) && (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-semibold">
+                              {doc.tehsil || doc.hospital?.tehsil || doc.city || doc.hospital?.city}
+                            </span>
+                          )}
+                        </div>
+
+                        {(doc.hospital?.name || doc.hospitalName) && (
+                          <p className="text-3xs text-slate-600 dark:text-slate-300 font-medium line-clamp-1">
+                            {doc.hospital?.name || doc.hospitalName}
+                          </p>
+                        )}
+
+                        {doc.qualifications && (
+                          <p className="text-3xs text-slate-500 dark:text-slate-400 line-clamp-1">
+                            {doc.qualifications} {doc.experienceYears ? `· ${doc.experienceYears} yrs experience` : ''}
+                          </p>
+                        )}
+
+                        {doc.registrationNumber && (
+                          <p className="text-[10px] text-slate-600 dark:text-slate-300 flex items-center gap-1 font-mono">
+                            <Award className="w-3 h-3 text-emerald-500 shrink-0" />
+                            <span>MMC Reg: {doc.registrationNumber}</span>
+                          </p>
+                        )}
+
+                        <div className="flex items-center gap-2 pt-0.5">
+                          {typeof doc.consultationFee === 'number' && (
+                            <span className="text-xs font-black text-slate-900 dark:text-white">
+                              {doc.consultationFee > 0 ? `₹${doc.consultationFee}` : 'Free Consultation'}
+                            </span>
+                          )}
+                          {doc.distanceFormatted && (
+                            <span className="text-[10px] text-slate-400 font-mono">
+                              • {doc.distanceFormatted}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Next Available Slot Preview */}
+                        {doc.nextAvailableSlot ? (
+                          <div className="p-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-500/20 text-3xs text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 font-medium">
+                            <Clock className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span>Next: <strong>{doc.nextAvailableSlot.date}</strong> at <strong>{doc.nextAvailableSlot.startTime}</strong> ({doc.nextAvailableSlot.remainingCapacity} seats left)</span>
+                          </div>
+                        ) : isVerifiedDoc ? (
+                          <div className="text-3xs text-slate-400 italic">
+                            Available for OPD appointments
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div className="pt-2.5 border-t border-gray-100 dark:border-slate-850 flex items-center justify-between gap-2">
+                        {isPublic ? (
+                          directPhone ? (
+                            <a
+                              href={`tel:${directPhone}`}
+                              onClick={(e) => e.stopPropagation()}
+                              className="px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 text-rose-600 dark:text-rose-400 text-3xs font-bold inline-flex items-center gap-1"
+                            >
+                              <Phone className="w-2.5 h-2.5" />
+                              <span>{directPhone}</span>
+                            </a>
+                          ) : (
+                            <span className="text-3xs text-amber-600 dark:text-amber-400 font-semibold">
+                              Public Listing
+                            </span>
+                          )
+                        ) : (
+                          <span className="text-3xs text-emerald-600 dark:text-emerald-400 font-bold">
+                            OPD Slots Available
+                          </span>
+                        )}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openDoctorProfile(doc);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-3xs font-bold cursor-pointer"
+                          >
+                            Profile
+                          </button>
+                          <span className="text-2xs font-bold text-slate-400">
+                            {selectedDoctor?.id === doc.id ? 'Selected' : (isPublic ? 'Info' : 'Book')} →
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {districtTotalPages > 1 && (
+                <div className="flex items-center justify-between pt-2">
+                  <button
+                    type="button"
+                    disabled={districtPage <= 1}
+                    onClick={() => setDistrictPage((p) => Math.max(1, p - 1))}
+                    className="px-4 py-2 rounded-xl border border-gray-200 dark:border-slate-800 text-xs font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    Previous
+                  </button>
+                  <span className="text-xs text-slate-500">
+                    Page {districtPage} / {districtTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={districtPage >= districtTotalPages}
+                    onClick={() => setDistrictPage((p) => Math.min(districtTotalPages, p + 1))}
+                    className="px-4 py-2 rounded-xl border border-gray-200 dark:border-slate-800 text-xs font-bold disabled:opacity-40 cursor-pointer"
+                  >
+                    Next Page
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {/* -------------------------------------------------------------
-          STEP 1: Select Hospital
+          STEP 1: Select Hospital (only shown in BY_HOSPITAL mode)
           ------------------------------------------------------------- */}
+      {browseMode === 'BY_HOSPITAL' && (
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-black text-slate-900 dark:text-white uppercase tracking-wider flex items-center gap-2">
@@ -514,16 +1037,65 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
             <span>Step 1: Choose Medical Center</span>
           </h3>
           <span className="text-3xs text-slate-400 font-medium">
-            {hospitals.length} center{hospitals.length !== 1 ? 's' : ''} available
+            {loadingHospitals
+              ? 'Searching medical centers...'
+              : hospitalError
+                ? 'Directory unavailable'
+                : totalHospitalsCount > hospitals.length
+                  ? `Showing ${hospitals.length} of ${totalHospitalsCount} matching centers`
+                  : `${totalHospitalsCount} center${totalHospitalsCount !== 1 ? 's' : ''} available`}
           </span>
         </div>
 
         {loadingHospitals ? (
-          <div className="py-8 text-center text-xs text-slate-400">Loading hospitals...</div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {[1, 2, 3].map((idx) => (
+              <div
+                key={idx}
+                className="p-5 rounded-3xl border border-gray-200 dark:border-slate-800 bg-white dark:bg-slate-950 animate-pulse space-y-3"
+              >
+                <div className="h-4 w-3/4 bg-slate-200 dark:bg-slate-800 rounded" />
+                <div className="h-3 w-1/2 bg-slate-100 dark:bg-slate-800/70 rounded" />
+                <div className="h-3 w-full bg-slate-100 dark:bg-slate-800/70 rounded" />
+                <div className="h-6 w-1/3 bg-slate-200 dark:bg-slate-800 rounded-full" />
+              </div>
+            ))}
+          </div>
+        ) : hospitalError ? (
+          <div className="py-8 text-center text-xs bg-rose-50/70 dark:bg-rose-950/20 rounded-2xl border border-rose-200 dark:border-rose-900/50 p-6 space-y-3">
+            <AlertTriangle className="w-6 h-6 text-rose-500 mx-auto" />
+            <div className="space-y-1">
+              <p className="font-bold text-rose-800 dark:text-rose-200">Unable to load directory</p>
+              <p className="text-3xs text-rose-600 dark:text-rose-400">{hospitalError}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchHospitals(userCoords?.lat ?? null, userCoords?.lng ?? null, hospitalSearch)}
+              className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
+            >
+              Retry Connection
+            </button>
+          </div>
         ) : hospitals.length === 0 ? (
-          <div className="py-8 text-center text-xs text-slate-400 bg-white dark:bg-slate-950 rounded-2xl border border-gray-200 dark:border-slate-800 p-6 space-y-2">
-            <p className="font-semibold text-slate-700 dark:text-slate-300">No medical centers matched your search.</p>
-            <p className="text-3xs text-slate-400">Try searching "Max", "Alexis", "GMCH", "Mayo", "AIIMS", or clearing the search query.</p>
+          <div className="py-8 text-center text-xs text-slate-400 bg-white dark:bg-slate-950 rounded-2xl border border-gray-200 dark:border-slate-800 p-6 space-y-3">
+            <p className="font-semibold text-slate-700 dark:text-slate-300">
+              {hospitalSearch.trim()
+                ? `No matching records for "${hospitalSearch.trim()}".`
+                : 'No matching medical centers found.'}
+            </p>
+            <p className="text-3xs text-slate-400">Try searching "Max", "Alexis", "GMC", "AIIMS", "Kingsway", or clearing the search query.</p>
+            {hospitalSearch.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHospitalSearch('');
+                  fetchHospitals(userCoords?.lat ?? null, userCoords?.lng ?? null, '');
+                }}
+                className="px-4 py-2 bg-slate-900 dark:bg-slate-800 text-white rounded-xl text-xs font-bold hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                Clear search
+              </button>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -609,11 +1181,12 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* -------------------------------------------------------------
           STEP 2: Choose Doctor Specialist & Specialization
           ------------------------------------------------------------- */}
-      {selectedHospital && (
+      {browseMode === 'BY_HOSPITAL' && selectedHospital && (
         <div className="space-y-4 pt-4 border-t border-gray-200 dark:border-slate-800">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
@@ -679,7 +1252,7 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredDoctors.map((doc) => {
                 const isSelected = selectedDoctor?.id === doc.id;
-                const isPublicListed = doc.bookingEnabled === false || doc.verificationStatus === 'PUBLIC_DIRECTORY_LISTED';
+                const isPublicListed = doc.bookingEnabled === false || doc.verificationStatus === 'PUBLIC_DIRECTORY_LISTED' || doc.verificationStatus === 'IMPORTED_SOURCE_FOUND';
 
                 return (
                   <div
@@ -756,6 +1329,21 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
                         </p>
                       )}
 
+                      <div className="flex items-center gap-2 pt-0.5">
+                        {typeof doc.consultationFee === 'number' && (
+                          <span className="text-xs font-black text-slate-900 dark:text-white">
+                            {doc.consultationFee > 0 ? `₹${doc.consultationFee}` : 'Free Consultation'}
+                          </span>
+                        )}
+                      </div>
+
+                      {doc.nextAvailableSlot ? (
+                        <div className="p-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-500/20 text-3xs text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 font-medium">
+                          <Clock className="w-3 h-3 text-emerald-600 shrink-0" />
+                          <span>Next: <strong>{doc.nextAvailableSlot.date}</strong> at <strong>{doc.nextAvailableSlot.startTime}</strong> ({doc.nextAvailableSlot.remainingCapacity} seats left)</span>
+                        </div>
+                      ) : null}
+
                       {/* Source Provenance */}
                       {doc.sourceUrl && (
                         <p className="text-[10px] text-slate-400 flex items-center gap-1 truncate">
@@ -822,7 +1410,7 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
       {selectedDoctor && (
         <div className="space-y-4 pt-4 border-t border-gray-200 dark:border-slate-800">
           {/* Public Doctor Directory Notice: Real Invariant - Never generate fake slots! */}
-          {selectedDoctor.bookingEnabled === false || selectedDoctor.verificationStatus === 'PUBLIC_DIRECTORY_LISTED' ? (
+          {selectedDoctor.bookingEnabled === false || selectedDoctor.verificationStatus === 'PUBLIC_DIRECTORY_LISTED' || selectedDoctor.verificationStatus === 'IMPORTED_SOURCE_FOUND' ? (
             <div className="p-6 rounded-3xl bg-amber-500/5 dark:bg-amber-950/20 border border-amber-500/20 space-y-4">
               <div className="flex items-start gap-3">
                 <div className="w-10 h-10 rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
@@ -830,10 +1418,10 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
                 </div>
                 <div className="space-y-1">
                   <h4 className="font-bold text-sm text-slate-900 dark:text-white">
-                    Public Doctor Directory Profile — Direct LifeLink Booking Unavailable
+                    Public Directory Listing — contact facility directly
                   </h4>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                    <strong>{selectedDoctor.name}</strong> ({selectedDoctor.designation || selectedDoctor.specialization}) is publicly listed at <strong>{selectedHospital?.name}</strong>. LifeLink maintains public doctor directory provenance, but online OPD token booking is reserved for verified partner integrations with live EHR slot synchronization.
+                    <strong>{selectedDoctor.name}</strong> ({selectedDoctor.designation || selectedDoctor.specialization}) is listed from official public records at <strong>{selectedDoctor.hospital?.name || selectedDoctor.hospitalName || selectedHospital?.name || 'the facility'}</strong>. Online OPD slot booking is disabled until direct facility EHR onboarding is verified.
                   </p>
                   <p className="text-3xs text-slate-400">
                     Source: {selectedDoctor.sourceUrl} · Retrieved: {selectedDoctor.sourceRetrievedAt ? new Date(selectedDoctor.sourceRetrievedAt).toLocaleDateString() : 'Official Public Record'}
@@ -842,13 +1430,13 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
               </div>
 
               <div className="pt-2 flex flex-wrap items-center gap-3">
-                {selectedHospital?.contactNumber && (
+                {(selectedDoctor.publiclyListedContact || selectedDoctor.contactPhone || selectedHospital?.contactNumber) && (
                   <a
-                    href={`tel:${selectedHospital.contactNumber}`}
+                    href={`tel:${selectedDoctor.publiclyListedContact || selectedDoctor.contactPhone || selectedHospital?.contactNumber}`}
                     className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-colors inline-flex items-center gap-2"
                   >
                     <Phone className="w-4 h-4" />
-                    Call Hospital OPD: {selectedHospital.contactNumber}
+                    Call Facility: {selectedDoctor.publiclyListedContact || selectedDoctor.contactPhone || selectedHospital?.contactNumber}
                   </a>
                 )}
                 {selectedDoctor.profileUrl && (
@@ -1457,6 +2045,150 @@ export const BookAppointmentSection: React.FC<BookAppointmentSectionProps> = ({
             >
               Close
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------------------------------------------------
+          Doctor Profile & Linked Hospitals Modal
+          ------------------------------------------------------------- */}
+      {inspectedDoctor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn">
+          <div className="bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 md:p-8 max-w-lg w-full max-h-[85vh] overflow-y-auto shadow-2xl space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                  <Stethoscope className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-lg font-black text-slate-900 dark:text-white truncate">
+                    {inspectedDoctor.name}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {inspectedDoctor.specialization || 'General Medicine'}
+                    {inspectedDoctor.designation ? ` • ${inspectedDoctor.designation}` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectedDoctor(null)}
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-gray-100 dark:hover:bg-slate-900 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {loadingDoctorProfile && (
+              <div className="text-xs text-slate-400 font-medium">Loading full registration & hospital affiliations...</div>
+            )}
+
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 space-y-2 text-xs">
+              {inspectedDoctor.qualifications && (
+                <div>
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">Qualifications</span>
+                  <p className="font-semibold text-slate-800 dark:text-slate-200">{inspectedDoctor.qualifications}</p>
+                </div>
+              )}
+              {typeof inspectedDoctor.experienceYears === 'number' && inspectedDoctor.experienceYears > 0 && (
+                <div>
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">Clinical Experience</span>
+                  <p className="font-semibold text-slate-800 dark:text-slate-200">{inspectedDoctor.experienceYears} years</p>
+                </div>
+              )}
+              {inspectedDoctor.registrationNumber && (
+                <div>
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">Registration / Council ID</span>
+                  <p className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                    {inspectedDoctor.registrationNumber}
+                    {inspectedDoctor.councilName ? ` (${inspectedDoctor.councilName})` : ''}
+                  </p>
+                </div>
+              )}
+              <div>
+                <span className="text-[10px] font-bold uppercase text-slate-400 block">Verification Status</span>
+                <p className="font-semibold text-slate-800 dark:text-slate-200">
+                  {inspectedDoctor.verificationStatus || 'VERIFIED_PUBLIC_LISTING'}
+                </p>
+              </div>
+              {inspectedDoctor.sourceUrl && (
+                <div>
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">Source</span>
+                  <a
+                    href={inspectedDoctor.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-teal-600 dark:text-teal-400 font-bold hover:underline break-all"
+                  >
+                    <span>{inspectedDoctor.sourceUrl}</span>
+                    <ExternalLink className="w-3 h-3 shrink-0" />
+                  </a>
+                </div>
+              )}
+            </div>
+
+            {/* Linked Hospitals / Affiliations */}
+            <div className="space-y-2">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                Linked Facilities & Hospitals
+              </h4>
+              {inspectedDoctor.hospital ? (
+                <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 text-xs">
+                  <p className="font-bold text-slate-900 dark:text-white">{inspectedDoctor.hospital.name}</p>
+                  <p className="text-slate-500 text-3xs mt-0.5">
+                    {inspectedDoctor.hospital.address || inspectedDoctor.hospital.locality || 'Nagpur'}
+                  </p>
+                  {inspectedDoctor.hospital.contactNumber && (
+                    <a
+                      href={`tel:${inspectedDoctor.hospital.contactNumber}`}
+                      className="inline-flex items-center gap-1 text-teal-600 font-bold mt-1.5"
+                    >
+                      <Phone className="w-3 h-3" />
+                      <span>{inspectedDoctor.hospital.contactNumber}</span>
+                    </a>
+                  )}
+                </div>
+              ) : null}
+              {Array.isArray(inspectedDoctor.affiliations) &&
+                inspectedDoctor.affiliations.map((aff: any, idx: number) => (
+                  <div key={aff.id || idx} className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 text-xs">
+                    <p className="font-bold text-slate-900 dark:text-white">{aff.hospital?.name || aff.clinicName}</p>
+                    {aff.hospital?.address && (
+                      <p className="text-slate-500 text-3xs mt-0.5">{aff.hospital.address}</p>
+                    )}
+                  </div>
+                ))}
+            </div>
+
+            <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 dark:border-slate-800">
+              {inspectedDoctor.bookingEnabled !== false &&
+              inspectedDoctor.verificationStatus !== 'PUBLIC_DIRECTORY_LISTED' &&
+              inspectedDoctor.verificationStatus !== 'IMPORTED_SOURCE_FOUND' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const doc = inspectedDoctor;
+                    setInspectedDoctor(null);
+                    setSelectedDoctor(doc);
+                    if (doc.hospital) setSelectedHospital(doc.hospital);
+                  }}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black cursor-pointer"
+                >
+                  Select OPD Time Slot
+                </button>
+              ) : (
+                <div className="flex-1 text-3xs text-amber-600 dark:text-amber-400 font-semibold">
+                  Online OPD slots are not configured for this public listing. Call the facility directly.
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setInspectedDoctor(null)}
+                className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -88,8 +88,8 @@ export interface HospitalBookingRecord {
 interface HospitalBedAvailabilitySectionProps {
   apiFetch: (url: string, options?: RequestInit) => Promise<any>;
   user: any;
-  userLat?: number;
-  userLng?: number;
+  userLat?: number | null;
+  userLng?: number | null;
   onNavigateTab?: (tab: string) => void;
   socket?: any;
 }
@@ -712,19 +712,28 @@ export const HospitalBedAvailabilitySection: React.FC<HospitalBedAvailabilitySec
                     </div>
 
                     <div className="text-right shrink-0">
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider ${
-                          hasAvailableBeds
-                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        <Bed className="w-3.5 h-3.5" />
-                        <span>{h.availableBeds} Available</span>
-                      </span>
-                      <span className="text-3xs font-medium text-slate-400 block mt-1">
-                        Total Capacity: {h.totalBeds}
-                      </span>
+                      {h.totalBeds > 0 ? (
+                        <>
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider ${
+                              hasAvailableBeds
+                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            <Bed className="w-3.5 h-3.5" />
+                            <span>{h.availableBeds} Available</span>
+                          </span>
+                          <span className="text-3xs font-medium text-slate-400 block mt-1">
+                            Total Capacity: {h.totalBeds}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                          <Bed className="w-3.5 h-3.5 text-slate-400" />
+                          <span>Live bed availability not provided.</span>
+                        </span>
+                      )}
                     </div>
                   </div>
 

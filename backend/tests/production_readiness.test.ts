@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'http';
 import app from '../src/app';
-import prisma, { inMemoryDb } from '../src/db';
+import prisma, { inMemoryDb, getDatabaseModeInfo } from '../src/db';
 import { validateEnvironment } from '../src/config/envValidator';
 import { maskPhoneNumber, maskEmail, redactSensitiveString, sanitizeForLogging } from '../src/utils/privacyRedactor';
 import { recoverInterruptedDispatches } from '../src/services/dispatchEngine';
@@ -126,6 +126,30 @@ test('1.5. validateEnvironment rejects missing or non-PostgreSQL DATABASE_URL in
   }
 });
 
+test('1.6: Fail fast in production if USE_IN_MEMORY_DB=true', () => {
+  const originalEnv = process.env;
+  try {
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'production',
+      JWT_SECRET: 'b'.repeat(64),
+      JWT_REFRESH_SECRET: 'c'.repeat(64),
+      PORT: '5000',
+      CORS_ORIGIN: 'https://app.lifelink.com',
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/lifelink',
+      USE_IN_MEMORY_DB: 'true',
+      GOOGLE_OAUTH_CLIENT_ID: '12345.apps.googleusercontent.com',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'secret_google_key_123456',
+    };
+    assert.throws(
+      () => validateEnvironment(),
+      /USE_IN_MEMORY_DB=true is not permitted in production/
+    );
+  } finally {
+    process.env = originalEnv;
+  }
+});
+
 // =============================================================================
 // 2. PRIVACY-SAFE LOGGING & DPDP REDACTION
 // =============================================================================
@@ -200,10 +224,64 @@ test('3.2. Readiness probes (/ready and /api/v1/health/ready) report database st
   const body = (await res.json()) as any;
   assert.ok(body.service === 'LifeLink Backend API');
   assert.ok(body.database);
+  assert.equal(typeof body.database.persistentMultiDevice, 'boolean');
+  assert.ok(body.database.mode);
   // Guarantee connection credentials or passwords are NEVER leaked in readiness probe
   const serialized = JSON.stringify(body);
   assert.ok(!serialized.includes('password'));
   assert.ok(!serialized.includes('DATABASE_URL'));
+});
+
+test('3.3. getDatabaseModeInfo distinguishes single-node dev/demo sandbox from persistent PostgreSQL', () => {
+  const originalEnv = process.env;
+  try {
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'development',
+      USE_IN_MEMORY_DB: 'true',
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/lifelink',
+    };
+    const devSandbox = getDatabaseModeInfo();
+    assert.equal(devSandbox.mode, 'in_memory_dev_sandbox');
+    assert.equal(devSandbox.persistentMultiDevice, false);
+    assert.equal(devSandbox.demoAccountsSeeded, true);
+
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'development',
+      USE_IN_MEMORY_DB: 'false',
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/lifelink',
+    };
+    const devPg = getDatabaseModeInfo();
+    assert.equal(devPg.mode, 'postgresql');
+    assert.equal(devPg.persistentMultiDevice, true);
+    assert.equal(devPg.demoAccountsSeeded, false);
+
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'production',
+      USE_IN_MEMORY_DB: 'false',
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/lifelink',
+    };
+    const prodPg = getDatabaseModeInfo();
+    assert.equal(prodPg.mode, 'postgresql');
+    assert.equal(prodPg.persistentMultiDevice, true);
+    assert.equal(prodPg.demoAccountsSeeded, false);
+
+    // Even if USE_IN_MEMORY_DB=true were mistakenly set in production, production never selects dev sandbox
+    process.env = {
+      ...originalEnv,
+      NODE_ENV: 'production',
+      USE_IN_MEMORY_DB: 'true',
+      DATABASE_URL: 'postgresql://user:pass@localhost:5432/lifelink',
+    };
+    const prodForcedPg = getDatabaseModeInfo();
+    assert.equal(prodForcedPg.mode, 'postgresql');
+    assert.equal(prodForcedPg.persistentMultiDevice, true);
+    assert.equal(prodForcedPg.demoAccountsSeeded, false);
+  } finally {
+    process.env = originalEnv;
+  }
 });
 
 // =============================================================================

@@ -1,26 +1,10 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate, useLocation, Link } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import {
-  Mail,
-  Lock,
-  Eye,
-  EyeOff,
-  ShieldAlert,
-  ArrowRight,
-  AlertCircle,
-  Building,
-  User,
-  Truck,
-  KeyRound,
-  Smartphone,
-  ShieldCheck,
-  CheckCircle2,
-} from 'lucide-react';
-import { ThemeToggle } from '../components/ui/ThemeToggle';
-import { HeartbeatLoader } from '../components/ui/HeartbeatLoader';
 import { OtpScreen } from '../components/auth/OtpScreen';
+import { LoginPage, type SignInMode } from '../components/ui/sign-in-page';
 import { supabase, isSupabaseConfigured } from '../utils/supabaseClient';
+import { normalizeUserRole, resolvePostLoginRedirect } from '../utils/roleRouting';
 
 function maskEmailAddress(emailStr: string): string {
   const parts = emailStr.split('@');
@@ -32,42 +16,33 @@ function maskEmailAddress(emailStr: string): string {
 }
 
 export const Login: React.FC = () => {
-  const { user, login, apiFetch, syncSupabaseSession } = useAuth();
+  const { user, login, apiFetch, syncSupabaseSession, demoModeEnabled, loginAsDemo, loginAsGuest } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
-  // Intended destination preserved from ProtectedRoute
-  const destination = (location.state as any)?.from?.pathname;
+  // Intended destination preserved from ProtectedRoute (including query string e.g. ?sos=open)
+  const fromLocation = (location.state as { from?: { pathname?: string; search?: string } } | null)?.from;
+  const destination = fromLocation?.pathname
+    ? `${fromLocation.pathname}${fromLocation.search || ''}`
+    : undefined;
+  const isDriverIntent = Boolean(destination?.startsWith('/driver'));
 
   const getRedirectForRole = (role: string) => {
-    if (destination && destination !== '/login' && destination !== '/unauthorized') {
-      return destination;
-    }
-    if (role === 'PATIENT') return '/patient';
-    if (role === 'DRIVER') return '/driver';
-    if (role === 'ADMIN_HOSPITAL') return '/hospital';
-    if (role === 'OPERATOR_ADMIN') return '/operator';
-    if (role === 'SUPER_ADMIN') return '/super-admin';
-    return '/';
+    return resolvePostLoginRedirect(role, destination);
   };
 
-  // Auto-redirect if already authenticated
+  // Auto-redirect if already authenticated (never hijack a Driver login intent to Patient dashboard)
   useEffect(() => {
-    if (user) {
-      navigate(getRedirectForRole(user.role), { replace: true });
+    if (user && (!isDriverIntent || normalizeUserRole(user.role) === 'DRIVER')) {
+      navigate(resolvePostLoginRedirect(user.role, destination), { replace: true });
     }
-  }, [user, navigate]);
+  }, [user, navigate, destination, isDriverIntent]);
 
-  // Auth Mode: 'PASSWORD' vs 'OTP'
-  const [authMode, setAuthMode] = useState<'PASSWORD' | 'OTP'>('PASSWORD');
+  const [authMode, setAuthMode] = useState<SignInMode>('PASSWORD');
 
-  // Password Sign-in state
-  const [identifier, setIdentifier] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-
-  // OTP Sign-in state
+  // OTP / Unverified Email state
   const [otpStage, setOtpStage] = useState<'INPUT' | 'VERIFY'>('INPUT');
+  const [otpType, setOtpType] = useState<'LOGIN' | 'SIGNUP_CONFIRM'>('LOGIN');
   const [otpChannel, setOtpChannel] = useState<'EMAIL' | 'PHONE'>('EMAIL');
   const [maskedRecipient, setMaskedRecipient] = useState('');
   const [otpTargetIdentifier, setOtpTargetIdentifier] = useState('');
@@ -75,29 +50,45 @@ export const Login: React.FC = () => {
   const [deliveryFeedback, setDeliveryFeedback] = useState('');
   const [mockCode, setMockCode] = useState<string | undefined>();
   const [remainingAttempts, setRemainingAttempts] = useState<number | undefined>();
+  const [usingLocalOtp, setUsingLocalOtp] = useState(false);
+
+  // Unverified Supabase email fallback
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
+  const [pendingPassword, setPendingPassword] = useState<string>('');
+  const [resendLoading, setResendLoading] = useState(false);
 
   const [error, setError] = useState('');
+  const [infoMessage, setInfoMessage] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // 1. Password Login
-  const handlePasswordLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  // 1. Password Login (Local backend + Supabase signInWithPassword)
+  const handlePasswordLogin = async ({
+    identifier,
+    password,
+  }: {
+    identifier: string;
+    password: string;
+  }) => {
     setError('');
+    setInfoMessage('');
+    setUnverifiedEmail(null);
 
-    if (!identifier.trim() || !password) {
-      setError('Email or phone and password are required.');
+    const trimmed = identifier.trim();
+    if (!trimmed || !password) {
+      setError('Email address and password are required.');
       return;
     }
 
     setLoading(true);
 
     try {
-      const isEmail = identifier.includes('@');
+      const isEmail = trimmed.includes('@');
+      const normalizedEmail = trimmed.toLowerCase();
       const payload = isEmail
-        ? { email: identifier.trim().toLowerCase(), password }
-        : { phone: identifier.trim(), password };
+        ? { email: normalizedEmail, password }
+        : { phone: trimmed, password };
 
-      // Try local LifeLink login first
+      // Attempt backend local password authentication first
       try {
         const data = await apiFetch('/auth/login', {
           method: 'POST',
@@ -107,124 +98,296 @@ export const Login: React.FC = () => {
         login(data.token, data.user);
         navigate(getRedirectForRole(data.user.role), { replace: true });
         return;
-      } catch (localErr: any) {
-        // If local login fails and user supplied email, attempt Supabase Auth password sign-in
-        if (isEmail && isSupabaseConfigured() && supabase) {
-          const { data: sbData, error: sbError } = await supabase.auth.signInWithPassword({
-            email: identifier.trim().toLowerCase(),
-            password,
-          });
+      } catch (localErr: unknown) {
+        const errObj = localErr as { status?: number; message?: string };
 
-          if (!sbError && sbData?.session?.access_token) {
-            const syncedUser = await syncSupabaseSession(sbData.session.access_token);
-            navigate(getRedirectForRole(syncedUser.role), { replace: true });
-            return;
+        // Do not fall back when account is suspended/deactivated or rate-limited
+        if (errObj?.status === 403 || errObj?.status === 429) {
+          throw localErr;
+        }
+
+        // Fall back to Supabase Auth password login for email accounts
+        if (isEmail && isSupabaseConfigured() && supabase) {
+          try {
+            const { data: sbData, error: sbError } =
+              await supabase.auth.signInWithPassword({
+                email: normalizedEmail,
+                password,
+              });
+
+            if (!sbError && sbData?.session?.access_token) {
+              try {
+                const syncedUser = await syncSupabaseSession(sbData.session.access_token);
+                navigate(getRedirectForRole(syncedUser.role), { replace: true });
+                return;
+              } catch (syncErr: unknown) {
+                setError(
+                  syncErr instanceof Error
+                    ? syncErr.message
+                    : 'Signed in with Supabase, but failed to sync your LifeLink profile. Please try again.',
+                );
+                return;
+              }
+            }
+
+            if (sbError) {
+              const msg = sbError.message.toLowerCase();
+              if (
+                msg.includes('not confirmed') ||
+                msg.includes('email_not_confirmed') ||
+                msg.includes('unverified')
+              ) {
+                setUnverifiedEmail(normalizedEmail);
+                setPendingPassword(password);
+                setError(
+                  'Your email address has not been verified yet. Request a 6-digit code below to verify your email and sign in.',
+                );
+                return;
+              }
+              if (msg.includes('invalid login credentials')) {
+                setError(
+                  'Invalid email or password. Please check your credentials and try again.',
+                );
+                return;
+              }
+              if (!msg.includes('failed to fetch') && !msg.includes('network')) {
+                setError(sbError.message);
+                return;
+              }
+            }
+          } catch {
+            // Supabase network unreachable; preserve backend localErr message below
           }
         }
+
         throw localErr;
       }
-    } catch (err: any) {
-      setError(err.message || 'Invalid email or password. Please check your credentials.');
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Invalid email or password. Please check your credentials.';
+      setError(message);
     } finally {
       setLoading(false);
     }
   };
 
-  // 2. Initiate OTP Login
-  const handleRequestLoginOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleDemoLogin = async (role: 'PATIENT' | 'DRIVER') => {
     if (loading) return;
     setError('');
+    setInfoMessage('');
+    setLoading(true);
+    try {
+      const demoUser = await loginAsDemo(role);
+      navigate(getRedirectForRole(demoUser.role), { replace: true });
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to start demo session.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
 
-    if (!identifier.trim()) {
+  // 1B. Unverified Supabase Email -> Dispatch Signup Verification Code
+  const handleStartEmailVerification = async (targetEmail: string) => {
+    if (!isSupabaseConfigured() || !supabase || resendLoading) return;
+    setResendLoading(true);
+    setError('');
+    setInfoMessage('');
+
+    try {
+      const redirectUrl =
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/login`
+          : undefined;
+      const { error: resendError } = await supabase.auth.resend({
+        type: 'signup',
+        email: targetEmail,
+        options: { emailRedirectTo: redirectUrl },
+      });
+
+      if (resendError) {
+        const msg = resendError.message.toLowerCase();
+        if (msg.includes('rate limit')) {
+          setError(
+            'Too many verification requests. Please wait a minute before trying again.',
+          );
+        } else {
+          setError(resendError.message);
+        }
+        return;
+      }
+
+      setOtpType('SIGNUP_CONFIRM');
+      setOtpChannel('EMAIL');
+      setOtpTargetIdentifier(targetEmail);
+      setMaskedRecipient(maskEmailAddress(targetEmail));
+      setProviderConfigured(true);
+      setDeliveryFeedback(
+        'Enter the 6-digit verification code sent to your email to activate and sign in to your account.',
+      );
+      setMockCode(undefined);
+      setOtpStage('VERIFY');
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to dispatch email verification code.',
+      );
+    } finally {
+      setResendLoading(false);
+    }
+  };
+
+  // 2. Initiate Passwordless OTP Login
+  const handleRequestLoginOtp = async (identifier: string) => {
+    if (loading) return;
+    setError('');
+    setInfoMessage('');
+    setUnverifiedEmail(null);
+
+    const trimmed = identifier.trim();
+    if (!trimmed) {
       setError('Please provide your registered email address or mobile number.');
       return;
     }
 
     setLoading(true);
-    const isEmail = identifier.includes('@');
+    const isEmail = trimmed.includes('@');
     const channel = isEmail ? 'EMAIL' : 'PHONE';
 
-    // Passwordless Email OTP Login with Supabase
     if (isEmail && isSupabaseConfigured() && supabase) {
+      let fallBackToLocalOtp = false;
       try {
-        const redirectUrl = typeof window !== 'undefined' ? `${window.location.origin}/login` : undefined;
+        const normalizedEmail = trimmed.toLowerCase();
+        const redirectUrl =
+          typeof window !== 'undefined'
+            ? `${window.location.origin}/login`
+            : undefined;
         const { error: otpError } = await supabase.auth.signInWithOtp({
-          email: identifier.trim().toLowerCase(),
+          email: normalizedEmail,
           options: {
-            shouldCreateUser: false, // Prevents unintended account creation during login
+            shouldCreateUser: false,
             emailRedirectTo: redirectUrl,
           },
         });
 
         if (otpError) {
           const rawMsg = otpError.message.toLowerCase();
-          if (rawMsg.includes('signups not allowed') || rawMsg.includes('not found') || rawMsg.includes('user')) {
-            setError('No account found for this email address. Please register first.');
+          if (rawMsg.includes('failed to fetch') || rawMsg.includes('network') || (otpError as any).name === 'AuthRetryableFetchError') {
+            fallBackToLocalOtp = true;
+          } else if (
+            rawMsg.includes('signups not allowed') ||
+            rawMsg.includes('not found') ||
+            rawMsg.includes('user')
+          ) {
+            setError(
+              'No account found for this email address. Please register first.',
+            );
           } else if (rawMsg.includes('rate limit')) {
-            setError('Too many login attempts. Please wait a minute before requesting another code.');
+            setError(
+              'Too many login attempts. Please wait a minute before requesting another code.',
+            );
           } else {
             setError(otpError.message);
           }
+          if (!fallBackToLocalOtp) {
+            setLoading(false);
+            return;
+          }
+        } else {
+          setOtpType('LOGIN');
+          setOtpChannel('EMAIL');
+          setOtpTargetIdentifier(normalizedEmail);
+          setMaskedRecipient(maskEmailAddress(trimmed));
+          setProviderConfigured(true);
+          setDeliveryFeedback(
+            'Enter the 6-digit login code sent to your email. You do NOT need to click any link in the email.',
+          );
+          setMockCode(undefined);
+          setUsingLocalOtp(false);
+          setOtpStage('VERIFY');
           setLoading(false);
           return;
         }
-
-        setOtpChannel('EMAIL');
-        setOtpTargetIdentifier(identifier.trim().toLowerCase());
-        setMaskedRecipient(maskEmailAddress(identifier.trim()));
-        setProviderConfigured(true);
-        setDeliveryFeedback('Enter the 6-digit login code sent to your email. You do NOT need to click any link in the email.');
-        setOtpStage('VERIFY');
-        setLoading(false);
-        return;
-      } catch (err: any) {
-        setError(err.message || 'Failed to dispatch login code.');
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('failed to fetch') || msg.includes('network')) {
+          fallBackToLocalOtp = true;
+        } else {
+          setError(
+            err instanceof Error ? err.message : 'Failed to dispatch login code.',
+          );
+          setLoading(false);
+          return;
+        }
+      }
+      if (!fallBackToLocalOtp) {
         setLoading(false);
         return;
       }
     }
 
     try {
+      setUsingLocalOtp(true);
       const data = await apiFetch('/auth/otp/send', {
         method: 'POST',
         body: JSON.stringify({
-          identifier: identifier.trim(),
+          identifier: trimmed,
           channel,
           purpose: 'LOGIN',
         }),
       });
 
+      setOtpType('LOGIN');
       setOtpChannel(data.channel || channel);
-      setOtpTargetIdentifier(data.identifier || identifier.trim());
-      setMaskedRecipient(data.maskedRecipient || identifier);
+      setOtpTargetIdentifier(data.identifier || trimmed);
+      setMaskedRecipient(data.maskedRecipient || trimmed);
       setProviderConfigured(Boolean(data.providerConfigured));
       setDeliveryFeedback(data.deliveryFeedback || '');
       setMockCode(data.mockCode);
       setOtpStage('VERIFY');
-    } catch (err: any) {
-      setError(err.message || 'Failed to dispatch login code.');
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to dispatch login code.',
+      );
     } finally {
       setLoading(false);
     }
   };
 
-  // 3. Resend Login OTP
-  const handleResendLoginOtp = async () => {
-    if (otpChannel === 'EMAIL' && isSupabaseConfigured() && supabase) {
+  // 3. Resend Verification / Login OTP
+  const handleResendOtp = async () => {
+    if (!usingLocalOtp && otpChannel === 'EMAIL' && isSupabaseConfigured() && supabase) {
       try {
-        const redirectUrl = typeof window !== 'undefined' ? `${window.location.origin}/login` : undefined;
-        const { error: resendError } = await supabase.auth.signInWithOtp({
-          email: otpTargetIdentifier,
-          options: {
-            shouldCreateUser: false,
-            emailRedirectTo: redirectUrl,
-          },
-        });
+        const redirectUrl =
+          typeof window !== 'undefined'
+            ? `${window.location.origin}/login`
+            : undefined;
+
+        const { error: resendError } =
+          otpType === 'SIGNUP_CONFIRM'
+            ? await supabase.auth.resend({
+                type: 'signup',
+                email: otpTargetIdentifier,
+                options: { emailRedirectTo: redirectUrl },
+              })
+            : await supabase.auth.signInWithOtp({
+                email: otpTargetIdentifier,
+                options: {
+                  shouldCreateUser: false,
+                  emailRedirectTo: redirectUrl,
+                },
+              });
+
         if (resendError) {
           const rawMsg = resendError.message.toLowerCase();
           if (rawMsg.includes('rate limit')) {
-            setError('Too many requests. Please wait a minute before requesting another code.');
+            setError(
+              'Too many requests. Please wait a minute before requesting another code.',
+            );
           } else {
             setError(resendError.message);
           }
@@ -232,16 +395,18 @@ export const Login: React.FC = () => {
         }
         return {
           success: true,
-          deliveryFeedback: 'A new 6-digit verification code has been dispatched to your email. Enter the code below without clicking any link.',
+          deliveryFeedback:
+            'A new 6-digit verification code has been dispatched to your email. Enter the code below without clicking any link.',
           providerConfigured: true,
         };
-      } catch (err: any) {
-        setError(err.message || 'Failed to resend code.');
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Failed to resend code.');
         return { success: false };
       }
     }
 
     try {
+      setUsingLocalOtp(true);
       const data = await apiFetch('/auth/otp/send', {
         method: 'POST',
         body: JSON.stringify({
@@ -256,34 +421,60 @@ export const Login: React.FC = () => {
         providerConfigured: data.providerConfigured,
         mockCode: data.mockCode,
       };
-    } catch (err: any) {
-      setError(err.message || 'Failed to resend code.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to resend code.');
       return { success: false };
     }
   };
 
-  // 4. Verify Login OTP
-  const handleVerifyLoginOtp = async (code: string) => {
+  // 4. Verify OTP (both Login OTP and Signup Confirmation OTP)
+  const handleVerifyOtp = async (code: string) => {
     if (loading) return;
     setLoading(true);
     setError('');
 
-    if (otpChannel === 'EMAIL' && isSupabaseConfigured() && supabase) {
+    if (!usingLocalOtp && otpChannel === 'EMAIL' && isSupabaseConfigured() && supabase) {
       try {
-        const { data: verifyData, error: verifyError } = await supabase.auth.verifyOtp({
-          email: otpTargetIdentifier,
-          token: code.trim(),
-          type: 'email',
-        });
+        const { data: verifyData, error: verifyError } =
+          await supabase.auth.verifyOtp({
+            email: otpTargetIdentifier,
+            token: code.trim(),
+            type: otpType === 'SIGNUP_CONFIRM' ? 'signup' : 'email',
+          });
 
-        if (verifyError || !verifyData?.session?.access_token) {
-          let errorMessage = 'Invalid or expired 6-digit login code. Please check and try again.';
+        let accessToken = verifyData?.session?.access_token;
+
+        // If signup confirmation succeeded without a session, sign in with held password
+        if (
+          !accessToken &&
+          !verifyError &&
+          otpType === 'SIGNUP_CONFIRM' &&
+          pendingPassword
+        ) {
+          const { data: signinData } = await supabase.auth.signInWithPassword({
+            email: otpTargetIdentifier,
+            password: pendingPassword,
+          });
+          if (signinData?.session?.access_token) {
+            accessToken = signinData.session.access_token;
+          }
+        }
+
+        if (verifyError || (!accessToken && otpType !== 'SIGNUP_CONFIRM')) {
+          let errorMessage =
+            'Invalid or expired 6-digit verification code. Please check and try again.';
           if (verifyError) {
             const rawMsg = verifyError.message.toLowerCase();
             if (rawMsg.includes('expired')) {
-              errorMessage = 'The verification code has expired. Please tap "Resend code" to receive a new one.';
-            } else if (rawMsg.includes('invalid') || rawMsg.includes('token') || rawMsg.includes('otp')) {
-              errorMessage = 'Invalid 6-digit login code. Please check your email and enter the latest code.';
+              errorMessage =
+                'The verification code has expired. Please tap "Resend code" to receive a new one.';
+            } else if (
+              rawMsg.includes('invalid') ||
+              rawMsg.includes('token') ||
+              rawMsg.includes('otp')
+            ) {
+              errorMessage =
+                'Invalid 6-digit code. Please check your email and enter the latest code.';
             } else {
               errorMessage = verifyError.message;
             }
@@ -293,11 +484,25 @@ export const Login: React.FC = () => {
           return;
         }
 
-        // Idempotently sync user profile with LifeLink backend
-        const syncedUser = await syncSupabaseSession(verifyData.session.access_token);
-        navigate(getRedirectForRole(syncedUser.role), { replace: true });
-      } catch (err: any) {
-        setError(err.message || 'Verification succeeded, but session restoration failed.');
+        if (accessToken) {
+          const syncedUser = await syncSupabaseSession(accessToken);
+          setPendingPassword('');
+          setUnverifiedEmail(null);
+          navigate(getRedirectForRole(syncedUser.role), { replace: true });
+          return;
+        }
+
+        // Email verified cleanly, prompt user to finish password sign-in
+        setPendingPassword('');
+        setUnverifiedEmail(null);
+        setOtpStage('INPUT');
+        setInfoMessage('Email verified. You can now sign in with your password.');
+      } catch (err: unknown) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Verification succeeded, but session restoration failed.',
+        );
       } finally {
         setLoading(false);
       }
@@ -317,259 +522,81 @@ export const Login: React.FC = () => {
 
       login(data.token, data.user);
       navigate(getRedirectForRole(data.user.role), { replace: true });
-    } catch (err: any) {
-      setError(err.message || 'Invalid verification code.');
-      if (err.remainingAttempts !== undefined) {
-        setRemainingAttempts(err.remainingAttempts);
+    } catch (err: unknown) {
+      const errObj = err as { message?: string; remainingAttempts?: number };
+      setError(errObj?.message || 'Invalid verification code.');
+      if (errObj?.remainingAttempts !== undefined) {
+        setRemainingAttempts(errObj.remainingAttempts);
       }
     } finally {
       setLoading(false);
     }
   };
 
+  const otpSlot =
+    otpStage === 'VERIFY' ? (
+      <OtpScreen
+        identifier={otpTargetIdentifier}
+        channel={otpChannel}
+        purpose={otpType === 'SIGNUP_CONFIRM' ? 'REGISTRATION' : 'LOGIN'}
+        maskedRecipient={maskedRecipient}
+        initialCooldown={60}
+        initialExpiresIn={otpChannel === 'EMAIL' ? 600 : 300}
+        providerConfigured={providerConfigured}
+        deliveryFeedback={deliveryFeedback}
+        mockCode={mockCode}
+        onVerify={handleVerifyOtp}
+        onResend={handleResendOtp}
+        onBackOrChange={() => {
+          setOtpStage('INPUT');
+          setError('');
+        }}
+        loading={loading}
+        error={error}
+        remainingAttempts={remainingAttempts}
+      />
+    ) : undefined;
+
+  const handleGuestLogin = async () => {
+    if (loading) return;
+    setError('');
+    setInfoMessage('');
+    setLoading(true);
+    try {
+      const guestUser = await loginAsGuest();
+      navigate(getRedirectForRole(guestUser.role), { replace: true });
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to start guest session.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-between selection:bg-teal-500/20 transition-colors">
-      {/* Top Header */}
-      <header className="max-w-6xl w-full mx-auto px-6 py-6 flex items-center justify-between">
-        <Link to="/" className="flex items-center gap-3 group">
-          <div className="w-9 h-9 rounded-xl bg-teal-600 flex items-center justify-center text-white shadow-md shadow-teal-600/30 group-hover:scale-105 transition-transform">
-            <ShieldAlert className="w-5 h-5" />
-          </div>
-          <span className="text-lg font-black tracking-tight uppercase font-mono">LifeLink</span>
-        </Link>
-        <div className="flex items-center gap-4">
-          <ThemeToggle />
-          <Link
-            to="/register"
-            className="text-xs font-semibold text-teal-600 dark:text-teal-400 hover:underline"
-          >
-            New Patient? Register Account
-          </Link>
-        </div>
-      </header>
-
-      {/* Main Container */}
-      <main className="max-w-md w-full mx-auto px-6 py-8">
-        {authMode === 'OTP' && otpStage === 'VERIFY' ? (
-          <OtpScreen
-            identifier={otpTargetIdentifier}
-            channel={otpChannel}
-            purpose="LOGIN"
-            maskedRecipient={maskedRecipient}
-            initialCooldown={60}
-            initialExpiresIn={otpChannel === 'EMAIL' ? 600 : 300}
-            providerConfigured={providerConfigured}
-            deliveryFeedback={deliveryFeedback}
-            mockCode={mockCode}
-            onVerify={handleVerifyLoginOtp}
-            onResend={handleResendLoginOtp}
-            onBackOrChange={() => setOtpStage('INPUT')}
-            loading={loading}
-            error={error}
-            remainingAttempts={remainingAttempts}
-          />
-        ) : (
-          <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/80 dark:border-slate-800 shadow-xl shadow-slate-950/5 p-6 sm:p-8">
-            {/* Header */}
-            <div className="text-center mb-6">
-              <div className="inline-flex items-center gap-2 px-3 py-1 bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 rounded-full text-xs font-semibold mb-3 border border-teal-100 dark:border-teal-900/60">
-                <ShieldCheck className="w-3.5 h-3.5 text-teal-600" />
-                <span>Secure LifeLink Portal</span>
-              </div>
-              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                Sign In to LifeLink
-              </h1>
-              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                Access emergency dispatch coordination, live ambulance maps, and health profiles.
-              </p>
-            </div>
-
-            {/* Segmented Auth Mode Switch */}
-            <div className="flex p-1 bg-slate-100 dark:bg-slate-800 rounded-xl mb-6">
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthMode('PASSWORD');
-                  setError('');
-                }}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                  authMode === 'PASSWORD'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900'
-                }`}
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>Password</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthMode('OTP');
-                  setError('');
-                }}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                  authMode === 'OTP'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900'
-                }`}
-              >
-                <Smartphone className="w-3.5 h-3.5" />
-                <span>One-Time Code (OTP)</span>
-              </button>
-            </div>
-
-            {/* Error Message */}
-            {error && (
-              <div className="mb-5 p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-400">
-                <AlertCircle className="w-4 h-4 shrink-0 text-rose-500 mt-0.5" />
-                <span>{error}</span>
-              </div>
-            )}
-
-            {/* MODE A: PASSWORD LOGIN */}
-            {authMode === 'PASSWORD' ? (
-              <form onSubmit={handlePasswordLogin} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                    Email or Mobile Number
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="text"
-                      required
-                      value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
-                      placeholder="name@example.com or 9876543210"
-                      className="w-full h-11 pl-10 pr-4 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-slate-900 dark:text-slate-100"
-                    />
-                    <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Password
-                    </label>
-                    <Link
-                      to="/forgot-password"
-                      className="text-xs font-semibold text-teal-600 dark:text-teal-400 hover:underline"
-                    >
-                      Forgot password?
-                    </Link>
-                  </div>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••••••"
-                      className="w-full h-11 pl-10 pr-10 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-slate-900 dark:text-slate-100"
-                    />
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full h-11 mt-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs uppercase tracking-wider transition-all shadow-md shadow-teal-600/20 active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed"
-                >
-                  {loading ? (
-                    <div className="flex items-center gap-2">
-                      <HeartbeatLoader size="small" />
-                      <span>Authenticating...</span>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2">
-                      <span>Sign In</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </div>
-                  )}
-                </button>
-              </form>
-            ) : (
-              /* MODE B: PASSWORDLESS OTP LOGIN */
-              <form onSubmit={handleRequestLoginOtp} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                    Registered Email or Mobile Number
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="text"
-                      required
-                      value={identifier}
-                      onChange={(e) => setIdentifier(e.target.value)}
-                      placeholder="name@example.com or 9876543210"
-                      className="w-full h-11 pl-10 pr-4 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-slate-900 dark:text-slate-100"
-                    />
-                    <Smartphone className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                  </div>
-                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                    We will send a 6-digit verification code to sign you in passwordlessly.
-                  </p>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading || !identifier.trim()}
-                  className="w-full h-11 mt-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs uppercase tracking-wider transition-all shadow-md shadow-teal-600/20 active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed"
-                >
-                  {loading ? (
-                    <div className="flex items-center gap-2">
-                      <HeartbeatLoader size="small" />
-                      <span>Sending OTP...</span>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2">
-                      <span>Send One-Time Code</span>
-                      <ArrowRight className="w-4 h-4" />
-                    </div>
-                  )}
-                </button>
-              </form>
-            )}
-
-            {/* Quick Portals Navigation */}
-            <div className="mt-8 pt-5 border-t border-slate-100 dark:border-slate-800 text-center">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 block mb-3">
-                Other Access Portals
-              </span>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <Link
-                  to="/admin/login"
-                  className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 flex items-center justify-center gap-1.5 font-medium text-slate-700 dark:text-slate-300 transition-colors"
-                >
-                  <Building className="w-3.5 h-3.5 text-teal-600" />
-                  <span>Hospital Admin</span>
-                </Link>
-                <Link
-                  to="/register-hospital"
-                  className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 flex items-center justify-center gap-1.5 font-medium text-slate-700 dark:text-slate-300 transition-colors"
-                >
-                  <Truck className="w-3.5 h-3.5 text-teal-600" />
-                  <span>Join Network</span>
-                </Link>
-              </div>
-            </div>
-          </div>
-        )}
-      </main>
-
-      {/* Footer */}
-      <footer className="max-w-6xl w-full mx-auto px-6 py-6 text-center text-xs text-slate-400 dark:text-slate-600">
-        &copy; {new Date().getFullYear()} LifeLink Emergency Network. Certified DPDP & HIPAA compliant.
-      </footer>
-    </div>
+    <LoginPage
+      authMode={authMode}
+      onAuthModeChange={(mode) => {
+        setAuthMode(mode);
+        setError('');
+        setInfoMessage('');
+        setUnverifiedEmail(null);
+      }}
+      onPasswordSubmit={handlePasswordLogin}
+      onOtpRequest={handleRequestLoginOtp}
+      loading={loading}
+      error={error}
+      infoMessage={infoMessage}
+      unverifiedEmail={unverifiedEmail}
+      onResendVerification={handleStartEmailVerification}
+      resendLoading={resendLoading}
+      demoModeEnabled={demoModeEnabled}
+      onDemoLogin={handleDemoLogin}
+      onGuestLogin={handleGuestLogin}
+      portalContext={isDriverIntent ? 'DRIVER' : 'DEFAULT'}
+      otpVerificationSlot={otpSlot}
+    />
   );
 };
 

@@ -659,3 +659,252 @@ test('19. Google OAuth endpoint rejects missing credentials and handles unconfig
   assert.ok(Array.isArray(unconfiguredData.instructions));
 });
 
+// -----------------------------------------------------------------------------
+// 20. Role alias normalization & portal separation (HTTP 403 boundary)
+// -----------------------------------------------------------------------------
+test('20. Auth endpoints normalize role aliases and enforce strict patient/driver portal separation', async () => {
+  const password = 'AliasRolePassword123!';
+  const passwordHash = await bcrypt.hash(password, 4);
+  const suffix = Date.now();
+
+  const createTestUser = async (email: string, name: string, rawRole: string) =>
+    prisma.user.create({
+      data: {
+        email,
+        name,
+        passwordHash,
+        role: rawRole as any,
+        isVerified: true,
+        active: true,
+        suspended: false,
+      } as any,
+    });
+
+  // 20.1. Legacy AMBULANCE_DRIVER role normalizes to canonical DRIVER across /login, /me, /refresh
+  const driverAliasEmail = `alias.driver.${suffix}@lifelink.org`;
+  await createTestUser(driverAliasEmail, 'Alias Driver', 'AMBULANCE_DRIVER');
+
+  const driverLoginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: driverAliasEmail, password }),
+  });
+  assert.equal(driverLoginRes.status, 200);
+  const driverLoginData = (await driverLoginRes.json()) as any;
+  assert.equal(driverLoginData.user.role, 'DRIVER');
+  assert.ok(driverLoginData.token);
+
+  const meRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
+    headers: { Authorization: `Bearer ${driverLoginData.token}` },
+  });
+  assert.equal(meRes.status, 200);
+  const meData = (await meRes.json()) as any;
+  assert.equal(meData.user.role, 'DRIVER');
+
+  const setCookies =
+    typeof driverLoginRes.headers.getSetCookie === 'function'
+      ? driverLoginRes.headers.getSetCookie()
+      : [driverLoginRes.headers.get('set-cookie') || ''].filter(Boolean);
+  const cookieHeader = setCookies.map((c) => c.split(';')[0]).filter(Boolean).join('; ');
+
+  const refreshRes = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+    },
+    body: JSON.stringify(
+      driverLoginData.refreshToken ? { refreshToken: driverLoginData.refreshToken } : {}
+    ),
+  });
+  assert.equal(refreshRes.status, 200);
+  const refreshData = (await refreshRes.json()) as any;
+  assert.equal(refreshData.user.role, 'DRIVER');
+
+  // 20.2. Lowercase/untrimmed driver alias normalizes to DRIVER
+  const lowerDriverEmail = `lower.driver.${suffix}@lifelink.org`;
+  await createTestUser(lowerDriverEmail, 'Lower Driver', 'driver');
+  const lowerLoginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: lowerDriverEmail, password }),
+  });
+  assert.equal(lowerLoginRes.status, 200);
+  const lowerLoginData = (await lowerLoginRes.json()) as any;
+  assert.equal(lowerLoginData.user.role, 'DRIVER');
+
+  // 20.3. HOSPITAL_ADMIN normalizes to ADMIN_HOSPITAL on /admin-login
+  const hospAliasEmail = `alias.hospital.${suffix}@lifelink.org`;
+  await createTestUser(hospAliasEmail, 'Alias Hospital Admin', 'HOSPITAL_ADMIN');
+  const hospLoginRes = await fetch(`${baseUrl}/api/v1/auth/admin-login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: hospAliasEmail, password }),
+  });
+  assert.equal(hospLoginRes.status, 200);
+  const hospLoginData = (await hospLoginRes.json()) as any;
+  assert.equal(hospLoginData.user.role, 'ADMIN_HOSPITAL');
+
+  // 20.4. PRIVATE_OPERATOR_ADMIN normalizes to OPERATOR_ADMIN on /login
+  const opAliasEmail = `alias.operator.${suffix}@lifelink.org`;
+  await createTestUser(opAliasEmail, 'Alias Operator Admin', 'PRIVATE_OPERATOR_ADMIN');
+  const opLoginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: opAliasEmail, password }),
+  });
+  assert.equal(opLoginRes.status, 200);
+  const opLoginData = (await opLoginRes.json()) as any;
+  assert.equal(opLoginData.user.role, 'OPERATOR_ADMIN');
+
+  // 20.5. Strict Patient <-> Driver portal separation on backend API endpoints
+  const patientEmail = `portal.patient.${suffix}@lifelink.org`;
+  await createTestUser(patientEmail, 'Portal Patient', 'PATIENT');
+  const patientLoginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: patientEmail, password }),
+  });
+  assert.equal(patientLoginRes.status, 200);
+  const patientLoginData = (await patientLoginRes.json()) as any;
+  assert.equal(patientLoginData.user.role, 'PATIENT');
+
+  const driverHitsPatientEndpoint = await fetch(`${baseUrl}/api/v1/sos/request`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${driverLoginData.token}`,
+    },
+    body: JSON.stringify({ pickupLat: 21.1458, pickupLng: 79.0882 }),
+  });
+  assert.equal(driverHitsPatientEndpoint.status, 403);
+
+  const patientHitsDriverEndpoint = await fetch(`${baseUrl}/api/v1/sos/driver/dashboard`, {
+    headers: {
+      Authorization: `Bearer ${patientLoginData.token}`,
+    },
+  });
+  assert.equal(patientHitsDriverEndpoint.status, 403);
+});
+
+// -----------------------------------------------------------------------------
+// 21. Account switch lifecycle: PATIENT -> logout -> DRIVER session isolation
+// -----------------------------------------------------------------------------
+test('21. Switching between PATIENT and DRIVER accounts clears previous refresh session and preserves strict portal checks', async () => {
+  const password = 'SwitchAccountPass123!';
+  const passwordHash = await bcrypt.hash(password, 4);
+  const suffix = Date.now();
+
+  const patientEmail = `switch.patient.${suffix}@lifelink.org`;
+  const driverEmail = `switch.driver.${suffix}@lifelink.org`;
+
+  await prisma.user.create({
+    data: {
+      email: patientEmail,
+      name: 'Switch Test Patient',
+      passwordHash,
+      role: Role.PATIENT,
+      isVerified: true,
+      active: true,
+      suspended: false,
+    } as any,
+  });
+
+  await prisma.user.create({
+    data: {
+      email: driverEmail,
+      name: 'Switch Test Driver',
+      passwordHash,
+      role: Role.DRIVER,
+      isVerified: true,
+      active: true,
+      suspended: false,
+    } as any,
+  });
+
+  // 1. Sign in as PATIENT -> PATIENT role & /driver/dashboard stays 403
+  const pLoginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: patientEmail, password }),
+  });
+  assert.equal(pLoginRes.status, 200);
+  const pLoginData = (await pLoginRes.json()) as any;
+  assert.equal(pLoginData.user.role, 'PATIENT');
+
+  const pDriverDash = await fetch(`${baseUrl}/api/v1/sos/driver/dashboard`, {
+    headers: { Authorization: `Bearer ${pLoginData.token}` },
+  });
+  assert.equal(pDriverDash.status, 403);
+
+  const pCookies =
+    typeof pLoginRes.headers.getSetCookie === 'function'
+      ? pLoginRes.headers.getSetCookie()
+      : [pLoginRes.headers.get('set-cookie') || ''].filter(Boolean);
+  const pCookieHeader = pCookies.map((c) => c.split(';')[0]).filter(Boolean).join('; ');
+
+  // 2. Logout clears session so previous PATIENT refresh token cannot restore session
+  const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(pCookieHeader ? { Cookie: pCookieHeader } : {}),
+    },
+    body: JSON.stringify(pLoginData.refreshToken ? { refreshToken: pLoginData.refreshToken } : {}),
+  });
+  assert.equal(logoutRes.status, 200);
+
+  const staleRefreshRes = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(pCookieHeader ? { Cookie: pCookieHeader } : {}),
+    },
+    body: JSON.stringify(pLoginData.refreshToken ? { refreshToken: pLoginData.refreshToken } : {}),
+  });
+  assert.equal(staleRefreshRes.status, 401);
+
+  // 3. Sign in fresh as DRIVER -> DRIVER dashboard succeeds (200) and PATIENT SOS remains blocked (403)
+  const dLoginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: driverEmail, password }),
+  });
+  assert.equal(dLoginRes.status, 200);
+  const dLoginData = (await dLoginRes.json()) as any;
+  assert.equal(dLoginData.user.role, 'DRIVER');
+
+  const dMeRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
+    headers: { Authorization: `Bearer ${dLoginData.token}` },
+  });
+  assert.equal(dMeRes.status, 200);
+  const dMeData = (await dMeRes.json()) as any;
+  assert.equal(dMeData.user.role, 'DRIVER');
+
+  const dDriverDash = await fetch(`${baseUrl}/api/v1/sos/driver/dashboard`, {
+    headers: { Authorization: `Bearer ${dLoginData.token}` },
+  });
+  assert.equal(dDriverDash.status, 200);
+
+  const dPatientSos = await fetch(`${baseUrl}/api/v1/sos/request`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${dLoginData.token}`,
+    },
+    body: JSON.stringify({ pickupLat: 21.1458, pickupLng: 79.0882 }),
+  });
+  assert.equal(dPatientSos.status, 403);
+
+  // Neither PATIENT nor DRIVER gains access to Hospital Admin or Super Admin routes
+  const driverHitsHospitalFleet = await fetch(`${baseUrl}/api/v1/sos/fleet/hospital`, {
+    headers: { Authorization: `Bearer ${dLoginData.token}` },
+  });
+  assert.equal(driverHitsHospitalFleet.status, 403);
+
+  const patientHitsHospitalFleet = await fetch(`${baseUrl}/api/v1/sos/fleet/hospital`, {
+    headers: { Authorization: `Bearer ${pLoginData.token}` },
+  });
+  assert.equal(patientHitsHospitalFleet.status, 403);
+});
+

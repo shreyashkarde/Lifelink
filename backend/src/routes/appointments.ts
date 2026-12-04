@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { AppointmentStatus, Role } from '@prisma/client';
 import prisma from '../db';
 import { authenticate, AuthRequest } from '../middleware/auth';
+import { rateLimiter } from '../middleware/rateLimiter';
 import { getIO } from '../socket';
 import {
   notifyAppointmentConfirmed,
@@ -16,7 +17,7 @@ const router = Router();
 // ============================================================================
 // 1. POST /api/appointments - Book an appointment atomically
 // ============================================================================
-router.post('/', authenticate, async (req: AuthRequest, res) => {
+router.post('/', rateLimiter(20, 60 * 1000), authenticate, async (req: AuthRequest, res) => {
   if (!req.user) {
     return res.status(401).json({ message: 'Unauthorized' });
   }
@@ -276,20 +277,65 @@ router.post('/', authenticate, async (req: AuthRequest, res) => {
 });
 
 // ============================================================================
-// 2. GET /api/appointments/my - Get patient's appointments
+// 1.1 GET /api/appointments - Retrieve appointments scoped to caller role
 // ============================================================================
-router.get('/my', authenticate, async (req: AuthRequest, res) => {
+router.get('/', authenticate, async (req: AuthRequest, res) => {
   if (!req.user) {
     return res.status(401).json({ message: 'Unauthorized' });
   }
 
   try {
+    const whereClause: any = {};
+
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const adminHospital = await prisma.hospital.findUnique({
+        where: { adminUserId: req.user.id },
+      });
+      if (adminHospital) {
+        whereClause.hospitalId = adminHospital.id;
+      } else if (req.user.hospitalId) {
+        whereClause.hospitalId = req.user.hospitalId;
+      } else {
+        return res.json([]);
+      }
+    } else if (req.user.role === Role.PATIENT) {
+      whereClause.patientId = req.user.id;
+    } else if (req.user.role === Role.DOCTOR) {
+      const doctor =
+        (req.user.doctorId ? await prisma.doctor.findUnique({ where: { id: req.user.doctorId } }) : null) ||
+        (await prisma.doctor.findFirst({ where: { userId: req.user.id } }));
+      if (!doctor) {
+        return res.json([]);
+      }
+      whereClause.doctorId = doctor.id;
+    } else if (req.user.role === Role.SUPER_ADMIN) {
+      if (req.query.hospitalId) {
+        whereClause.hospitalId = req.query.hospitalId as string;
+      }
+      if (req.query.patientId) {
+        whereClause.patientId = req.query.patientId as string;
+      }
+    } else {
+      return res.status(403).json({
+        message: 'Forbidden: Your role is not authorized to list appointments.',
+        code: 'FORBIDDEN_APPOINTMENTS_ACCESS',
+      });
+    }
+
+    if (req.query.status) {
+      whereClause.status = req.query.status;
+    }
+    if (req.query.doctorId) {
+      whereClause.doctorId = req.query.doctorId;
+    }
+
     const appointments = await prisma.appointment.findMany({
-      where: { patientId: req.user.id },
+      where: whereClause,
       include: {
         doctor: {
           select: {
             id: true,
+            userId: true,
             name: true,
             specialization: true,
             consultationFee: true,
@@ -311,6 +357,69 @@ router.get('/my', authenticate, async (req: AuthRequest, res) => {
             contactNumber: true,
           },
         },
+        patient: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return res.json(appointments);
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Failed to fetch appointments' });
+  }
+});
+
+// ============================================================================
+// 2. GET /api/appointments/my - Get patient's appointments
+// ============================================================================
+router.get('/my', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user) {
+    return res.status(401).json({ message: 'Unauthorized' });
+  }
+
+  try {
+    const appointments = await prisma.appointment.findMany({
+      where: { patientId: req.user.id },
+      include: {
+        doctor: {
+          select: {
+            id: true,
+            name: true,
+            specialization: true,
+            qualifications: true,
+            experienceYears: true,
+            consultationFee: true,
+            registrationNumber: true,
+            registrationAuthority: true,
+            clinicAddress: true,
+            verificationStatus: true,
+          },
+        },
+        slot: {
+          select: {
+            id: true,
+            date: true,
+            startTime: true,
+            endTime: true,
+            slotDurationMinutes: true,
+          },
+        },
+        hospital: {
+          select: {
+            id: true,
+            name: true,
+            address: true,
+            city: true,
+            contactNumber: true,
+          },
+        },
+        consultationRecord: true,
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -336,7 +445,13 @@ router.get('/my-appointments', authenticate, async (req: AuthRequest, res) => {
             id: true,
             name: true,
             specialization: true,
+            qualifications: true,
+            experienceYears: true,
             consultationFee: true,
+            registrationNumber: true,
+            registrationAuthority: true,
+            clinicAddress: true,
+            verificationStatus: true,
           },
         },
         slot: {
@@ -345,6 +460,7 @@ router.get('/my-appointments', authenticate, async (req: AuthRequest, res) => {
             date: true,
             startTime: true,
             endTime: true,
+            slotDurationMinutes: true,
           },
         },
         hospital: {
@@ -352,9 +468,11 @@ router.get('/my-appointments', authenticate, async (req: AuthRequest, res) => {
             id: true,
             name: true,
             address: true,
+            city: true,
             contactNumber: true,
           },
         },
+        consultationRecord: true,
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -382,6 +500,7 @@ router.get('/:id', authenticate, async (req: AuthRequest, res) => {
         doctor: {
           select: {
             id: true,
+            userId: true,
             name: true,
             specialization: true,
             consultationFee: true,
@@ -419,6 +538,10 @@ router.get('/:id', authenticate, async (req: AuthRequest, res) => {
     }
 
     const isOwner = appointment.patientId === req.user.id;
+    const isAssignedDoctor = req.user.role === Role.DOCTOR && appointment.doctor?.id && (
+      appointment.doctor.userId === req.user.id ||
+      appointment.doctor.id === (await prisma.doctor.findFirst({ where: { userId: req.user.id } }))?.id
+    );
     let isHospitalAdmin = false;
     if (req.user.role === Role.ADMIN_HOSPITAL) {
       const adminHospital = await prisma.hospital.findUnique({
@@ -428,7 +551,7 @@ router.get('/:id', authenticate, async (req: AuthRequest, res) => {
     }
     const isSuperAdmin = req.user.role === Role.SUPER_ADMIN;
 
-    if (!isOwner && !isHospitalAdmin && !isSuperAdmin) {
+    if (!isOwner && !isAssignedDoctor && !isHospitalAdmin && !isSuperAdmin) {
       return res.status(403).json({
         message: "Forbidden: You do not have permission to access another user's appointment",
         code: 'UNAUTHORIZED_APPOINTMENT_ACCESS',
@@ -438,6 +561,67 @@ router.get('/:id', authenticate, async (req: AuthRequest, res) => {
     return res.json(appointment);
   } catch (error: any) {
     return res.status(500).json({ message: error.message || 'Failed to fetch appointment' });
+  }
+});
+
+/**
+ * GET /api/v1/appointments/:id/consultation
+ * Retrieve consultation notes, diagnosis, and prescription for a completed appointment.
+ * Accessible to the patient, attending doctor, hospital admin, and super admin.
+ */
+router.get('/:id/consultation', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user) {
+    return res.status(401).json({ message: 'Unauthorized' });
+  }
+
+  const { id } = req.params;
+
+  try {
+    const appointment = await prisma.appointment.findUnique({
+      where: { id },
+      include: { doctor: true, hospital: true },
+    });
+
+    if (!appointment) {
+      return res.status(404).json({ message: 'Appointment not found' });
+    }
+
+    const isOwner = appointment.patientId === req.user.id;
+    const isAssignedDoctor = req.user.role === Role.DOCTOR && appointment.doctor?.id && (
+      appointment.doctor.userId === req.user.id ||
+      appointment.doctor.id === (await prisma.doctor.findFirst({ where: { userId: req.user.id } }))?.id
+    );
+    let isHospitalAdmin = false;
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const adminHospital = await prisma.hospital.findUnique({
+        where: { adminUserId: req.user.id },
+      });
+      isHospitalAdmin = !!adminHospital && appointment.hospitalId === adminHospital.id;
+    }
+    const isSuperAdmin = req.user.role === Role.SUPER_ADMIN;
+
+    if (!isOwner && !isAssignedDoctor && !isHospitalAdmin && !isSuperAdmin) {
+      return res.status(403).json({
+        message: 'Forbidden: You do not have permission to view consultation records for this appointment',
+        code: 'UNAUTHORIZED_CONSULTATION_ACCESS',
+      });
+    }
+
+    const consultation = await prisma.consultationRecord.findFirst({
+      where: { appointmentId: id },
+      include: { doctor: true, hospital: true },
+    });
+
+    if (!consultation) {
+      return res.status(404).json({ message: 'No consultation notes recorded yet for this appointment.' });
+    }
+
+    return res.json({
+      success: true,
+      consultation,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Failed to fetch consultation notes' });
   }
 });
 

@@ -1,28 +1,14 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import {
-  User,
-  Mail,
-  Lock,
-  Phone,
-  Heart,
-  ShieldAlert,
-  Eye,
-  EyeOff,
-  CheckCircle2,
-  AlertCircle,
-  ArrowRight,
-  ShieldCheck,
-  Sparkles,
-  Smartphone,
-  ChevronDown,
-  ChevronUp,
-} from 'lucide-react';
-import { ThemeToggle } from '../components/ui/ThemeToggle';
-import { HeartbeatLoader } from '../components/ui/HeartbeatLoader';
+import { getDefaultDashboardForRole } from '../utils/roleRouting';
 import { OtpScreen } from '../components/auth/OtpScreen';
 import { VerificationSuccess } from '../components/auth/VerificationSuccess';
+import {
+  SignUpPage,
+  type CountryCodeOption,
+  type SignUpFormValues,
+} from '../components/ui/sign-up-page';
 import { supabase, isSupabaseConfigured } from '../utils/supabaseClient';
 
 function maskEmailAddress(emailStr: string): string {
@@ -34,7 +20,7 @@ function maskEmailAddress(emailStr: string): string {
   return `${visible}***@${domain}`;
 }
 
-const COUNTRY_CODES = [
+const COUNTRY_CODES: CountryCodeOption[] = [
   { code: '+91', label: 'India (+91)', flag: '🇮🇳' },
   { code: '+1', label: 'United States (+1)', flag: '🇺🇸' },
   { code: '+44', label: 'United Kingdom (+44)', flag: '🇬🇧' },
@@ -44,7 +30,7 @@ const COUNTRY_CODES = [
 ];
 
 export const Register: React.FC = () => {
-  const { user, login, apiFetch, syncSupabaseSession } = useAuth();
+  const { user, login, apiFetch, syncSupabaseSession, demoModeEnabled } = useAuth();
   const navigate = useNavigate();
 
   // Stages: 'FORM' | 'OTP' | 'SUCCESS'
@@ -53,34 +39,33 @@ export const Register: React.FC = () => {
   // Auto-redirect if already logged in (only during initial form view)
   useEffect(() => {
     if (user && stage === 'FORM') {
-      if (user.role === 'PATIENT') navigate('/patient');
-      else if (user.role === 'DRIVER') navigate('/driver');
-      else if (user.role === 'ADMIN_HOSPITAL') navigate('/hospital');
-      else if (user.role === 'SUPER_ADMIN') navigate('/super-admin');
+      navigate(getDefaultDashboardForRole(user.role), { replace: true });
     }
   }, [user, stage, navigate]);
 
-  // Form Fields
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [countryCode, setCountryCode] = useState('+91');
-  const [rawPhone, setRawPhone] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [verificationMethod, setVerificationMethod] = useState<'EMAIL' | 'PHONE'>('EMAIL');
+  // Consolidated Form State (optional medical fields left blank — never prefilled)
+  const [formValues, setFormValues] = useState<SignUpFormValues>({
+    name: '',
+    email: '',
+    countryCode: '+91',
+    rawPhone: '',
+    verificationMethod: 'EMAIL',
+    password: '',
+    confirmPassword: '',
+    bloodGroup: '',
+    allergies: '',
+    emergencyContactName: '',
+    emergencyContactPhone: '',
+    medicalNotes: '',
+    acceptedTerms: false,
+  });
 
-  // Optional Patient Emergency Medical Profile
-  const [bloodGroup, setBloodGroup] = useState('O+');
-  const [allergies, setAllergies] = useState('');
-  const [emergencyContactName, setEmergencyContactName] = useState('');
-  const [emergencyContactPhone, setEmergencyContactPhone] = useState('');
-  const [medicalNotes, setMedicalNotes] = useState('');
-  const [showMedicalProfile, setShowMedicalProfile] = useState(false);
-
-  // Password visibility
-  const [showPassword, setShowPassword] = useState(false);
-  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const handleFieldChange = <K extends keyof SignUpFormValues>(
+    field: K,
+    value: SignUpFormValues[K],
+  ) => {
+    setFormValues((prev) => ({ ...prev, [field]: value }));
+  };
 
   // OTP Verification state
   const [maskedRecipient, setMaskedRecipient] = useState('');
@@ -89,6 +74,8 @@ export const Register: React.FC = () => {
   const [deliveryFeedback, setDeliveryFeedback] = useState('');
   const [mockCode, setMockCode] = useState<string | undefined>();
   const [remainingAttempts, setRemainingAttempts] = useState<number | undefined>();
+  const [usingLocalOtp, setUsingLocalOtp] = useState(false);
+  const [pendingSyncToken, setPendingSyncToken] = useState<string | null>(null);
 
   // Success state
   const [createdUser, setCreatedUser] = useState<any>(null);
@@ -97,7 +84,22 @@ export const Register: React.FC = () => {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Inline validation checks
+  const {
+    name,
+    email,
+    countryCode,
+    rawPhone,
+    verificationMethod,
+    password,
+    confirmPassword,
+    bloodGroup,
+    allergies,
+    emergencyContactName,
+    emergencyContactPhone,
+    medicalNotes,
+    acceptedTerms,
+  } = formValues;
+
   const isPasswordLongEnough = password.length >= 12;
   const doPasswordsMatch = password.length > 0 && password === confirmPassword;
 
@@ -118,7 +120,7 @@ export const Register: React.FC = () => {
       return;
     }
 
-    if (!email.trim() || !email.includes('@')) {
+    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       setError('Please provide a valid email address for your LifeLink record.');
       return;
     }
@@ -139,68 +141,245 @@ export const Register: React.FC = () => {
     }
 
     if (!acceptedTerms) {
-      setError('You must accept the LifeLink terms of emergency care to register.');
+      setError(
+        'You must accept the LifeLink Emergency Terms of Service & Privacy Notice to register.',
+      );
       return;
     }
 
     if (loading) return;
     setLoading(true);
-    const identifier = verificationMethod === 'EMAIL' ? email.trim().toLowerCase() : fullPhone;
+    const identifier =
+      verificationMethod === 'EMAIL' ? email.trim().toLowerCase() : fullPhone;
 
-    // Supabase Email OTP Registration
-    if (verificationMethod === 'EMAIL' && isSupabaseConfigured() && supabase) {
+    const registrationMetadata = {
+      name: name.trim(),
+      phone: fullPhone || undefined,
+      countryCode,
+      role: 'PATIENT',
+      bloodGroup: bloodGroup || undefined,
+      allergies: allergies.trim() || undefined,
+      emergencyContactName: emergencyContactName.trim() || undefined,
+      emergencyContactPhone: emergencyContactPhone.trim() || undefined,
+      medicalNotes: medicalNotes.trim() || undefined,
+    };
+
+    // If Supabase signup already succeeded and only backend sync failed, retry sync directly
+    // instead of attempting a duplicate signup.
+    if (pendingSyncToken) {
       try {
-        const redirectUrl = typeof window !== 'undefined' ? `${window.location.origin}/register` : undefined;
+        const syncedUser = await syncSupabaseSession(
+          pendingSyncToken,
+          registrationMetadata,
+        );
+        setPendingSyncToken(null);
+        setCreatedUser(syncedUser);
+        setStage('SUCCESS');
+      } catch (syncErr: unknown) {
+        setError(
+          syncErr instanceof Error
+            ? syncErr.message
+            : 'Account created, but LifeLink profile sync failed. Please try again.',
+        );
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    const isNetworkError = (errLike: unknown): boolean => {
+      const msg = (
+        errLike instanceof Error
+          ? errLike.message
+          : typeof errLike === 'object' && errLike && 'message' in errLike
+            ? String((errLike as any).message)
+            : String(errLike || '')
+      ).toLowerCase();
+      return (
+        msg.includes('failed to fetch') ||
+        msg.includes('fetch failed') ||
+        msg.includes('network') ||
+        msg.includes('err_name_not_resolved') ||
+        (typeof errLike === 'object' && errLike !== null && (errLike as any).name === 'AuthRetryableFetchError')
+      );
+    };
+
+    // Supabase Email OTP Registration (with graceful fallback to LifeLink OTP if Supabase host is unreachable)
+    // In Demo Mode (DEMO_MODE=true), skip OTP screen/calls and synchronize the immediate Supabase session directly.
+    if ((demoModeEnabled || verificationMethod === 'EMAIL') && isSupabaseConfigured() && supabase) {
+      let fallBackToLocalOtp = false;
+      const signupEmail = demoModeEnabled ? email.trim().toLowerCase() : identifier;
+      try {
+        const redirectUrl =
+          typeof window !== 'undefined'
+            ? `${window.location.origin}/register`
+            : undefined;
         const { data: sbData, error: sbError } = await supabase.auth.signUp({
-          email: identifier,
+          email: signupEmail,
           password,
           options: {
             emailRedirectTo: redirectUrl,
-            data: {
-              name: name.trim(),
-              role: 'PATIENT',
-              bloodGroup,
-              allergies: allergies.trim() || undefined,
-              emergencyContactName: emergencyContactName.trim() || undefined,
-              emergencyContactPhone: emergencyContactPhone.trim() || undefined,
-              medicalNotes: medicalNotes.trim() || undefined,
-            },
+            data: registrationMetadata,
           },
         });
 
-        if (sbError) {
-          const rawMsg = sbError.message.toLowerCase();
-          if (rawMsg.includes('already registered') || rawMsg.includes('already exists')) {
-            setError('An account with this email address already exists. Please log in instead.');
+        const isAlreadyRegistered =
+          (sbError &&
+            (sbError.message.toLowerCase().includes('already registered') ||
+              sbError.message.toLowerCase().includes('already exists'))) ||
+          (sbData?.user &&
+            Array.isArray(sbData.user.identities) &&
+            sbData.user.identities.length === 0);
+
+        if (isAlreadyRegistered) {
+          // Recover / sign in to the existing account if the supplied password matches
+          const { data: existingSignIn, error: existingSignInErr } =
+            await supabase.auth.signInWithPassword({
+              email: signupEmail,
+              password,
+            });
+          if (!existingSignInErr && existingSignIn?.session?.access_token) {
+            setPendingSyncToken(existingSignIn.session.access_token);
+            try {
+              const syncedUser = await syncSupabaseSession(
+                existingSignIn.session.access_token,
+                registrationMetadata,
+              );
+              setPendingSyncToken(null);
+              setCreatedUser(syncedUser);
+              setStage('SUCCESS');
+            } catch (syncErr: unknown) {
+              setError(
+                syncErr instanceof Error
+                  ? syncErr.message
+                  : 'Signed into your existing account, but LifeLink profile sync failed. Please try again.',
+              );
+            }
+            setLoading(false);
+            return;
+          }
+
+          const signInMsg = (existingSignInErr?.message || '').toLowerCase();
+          if (signInMsg.includes('not confirmed') || signInMsg.includes('email_not_confirmed')) {
+            setOtpTargetIdentifier(signupEmail);
+            setMaskedRecipient(maskEmailAddress(signupEmail));
+            setProviderConfigured(true);
+            setDeliveryFeedback(
+              'This email is already registered but not yet verified. Enter the 6-digit code sent to your email or resend a new code.',
+            );
+            setMockCode(undefined);
+            setUsingLocalOtp(false);
+            setStage('OTP');
           } else {
-            setError(sbError.message);
+            setError(
+              'An account with this email address already exists. Please sign in with your existing password or email OTP.',
+            );
           }
           setLoading(false);
           return;
         }
 
-        // Supabase returns user with empty identities when user already exists & email confirmation is on
-        if (sbData.user && Array.isArray(sbData.user.identities) && sbData.user.identities.length === 0) {
-          setError('An account with this email address already exists. Please log in instead.');
+        if (sbError) {
+          if (!demoModeEnabled && isNetworkError(sbError)) {
+            fallBackToLocalOtp = true;
+          } else {
+            setError(sbError.message);
+            setLoading(false);
+            return;
+          }
+        } else if (sbData?.session?.access_token) {
+          // Email auto-confirmed: sync profile immediately into LifeLink DB
+          setPendingSyncToken(sbData.session.access_token);
+          try {
+            const syncedUser = await syncSupabaseSession(
+              sbData.session.access_token,
+              registrationMetadata,
+            );
+            setPendingSyncToken(null);
+            setCreatedUser(syncedUser);
+            setStage('SUCCESS');
+          } catch (syncErr: unknown) {
+            setError(
+              syncErr instanceof Error
+                ? syncErr.message
+                : 'Account created, but LifeLink profile sync failed. Please try again without re-registering.',
+            );
+          }
+          setLoading(false);
+          return;
+        } else if (demoModeEnabled) {
+          // Demo Mode: attempt immediate password sign-in when Confirm email is OFF in the demo Supabase project
+          const { data: signInData, error: signInErr } =
+            await supabase.auth.signInWithPassword({
+              email: signupEmail,
+              password,
+            });
+          if (!signInErr && signInData?.session?.access_token) {
+            setPendingSyncToken(signInData.session.access_token);
+            try {
+              const syncedUser = await syncSupabaseSession(
+                signInData.session.access_token,
+                registrationMetadata,
+              );
+              setPendingSyncToken(null);
+              setCreatedUser(syncedUser);
+              setStage('SUCCESS');
+            } catch (syncErr: unknown) {
+              setError(
+                syncErr instanceof Error
+                  ? syncErr.message
+                  : 'Account created, but LifeLink profile sync failed. Please try again without re-registering.',
+              );
+            }
+            setLoading(false);
+            return;
+          }
+          setError(
+            'Demo signup requires "Confirm email" to be turned OFF in the isolated demo Supabase project (Authentication -> Providers -> Email). Disable it for the demo project and retry.',
+          );
+          setLoading(false);
+          return;
+        } else {
+          setOtpTargetIdentifier(identifier);
+          setMaskedRecipient(maskEmailAddress(identifier));
+          setProviderConfigured(true);
+          setDeliveryFeedback(
+            'Enter the 6-digit verification code sent to your email. You do NOT need to click any link in the email.',
+          );
+          setMockCode(undefined);
+          setUsingLocalOtp(false);
+          setStage('OTP');
           setLoading(false);
           return;
         }
+      } catch (sbEx: unknown) {
+        if (!demoModeEnabled && isNetworkError(sbEx)) {
+          fallBackToLocalOtp = true;
+        } else {
+          setError(
+            sbEx instanceof Error
+              ? sbEx.message
+              : 'Supabase authentication failed. Please try again.',
+          );
+          setLoading(false);
+          return;
+        }
+      }
 
-        setOtpTargetIdentifier(identifier);
-        setMaskedRecipient(maskEmailAddress(identifier));
-        setProviderConfigured(true);
-        setDeliveryFeedback('Enter the 6-digit verification code sent to your email. You do NOT need to click any link in the email.');
-        setStage('OTP');
-        setLoading(false);
-        return;
-      } catch (sbEx: any) {
-        setError(sbEx?.message || 'Supabase authentication failed. Please try again.');
+      if (!fallBackToLocalOtp) {
         setLoading(false);
         return;
       }
     }
 
+    if (demoModeEnabled) {
+      setError('Demo email signup requires Supabase Auth to be configured on the frontend.');
+      setLoading(false);
+      return;
+    }
+
     try {
+      setUsingLocalOtp(true);
       const data = await apiFetch('/auth/otp/send', {
         method: 'POST',
         body: JSON.stringify({
@@ -216,8 +395,12 @@ export const Register: React.FC = () => {
       setDeliveryFeedback(data.deliveryFeedback || '');
       setMockCode(data.mockCode);
       setStage('OTP');
-    } catch (err: any) {
-      setError(err.message || 'Registration failed. Please review your details.');
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Registration failed. Please review your details.',
+      );
     } finally {
       setLoading(false);
     }
@@ -225,9 +408,12 @@ export const Register: React.FC = () => {
 
   // 2. Resend Registration OTP
   const handleResendOtp = async () => {
-    if (verificationMethod === 'EMAIL' && isSupabaseConfigured() && supabase) {
+    if (!usingLocalOtp && verificationMethod === 'EMAIL' && isSupabaseConfigured() && supabase) {
       try {
-        const redirectUrl = typeof window !== 'undefined' ? `${window.location.origin}/register` : undefined;
+        const redirectUrl =
+          typeof window !== 'undefined'
+            ? `${window.location.origin}/register`
+            : undefined;
         const { error: resendError } = await supabase.auth.resend({
           type: 'signup',
           email: otpTargetIdentifier,
@@ -238,7 +424,9 @@ export const Register: React.FC = () => {
         if (resendError) {
           const rawMsg = resendError.message.toLowerCase();
           if (rawMsg.includes('rate limit')) {
-            setError('Too many resend requests. Please wait a minute before requesting another code.');
+            setError(
+              'Too many resend requests. Please wait a minute before requesting another code.',
+            );
           } else {
             setError(resendError.message);
           }
@@ -246,16 +434,22 @@ export const Register: React.FC = () => {
         }
         return {
           success: true,
-          deliveryFeedback: 'A new 6-digit verification code has been dispatched to your email. Enter the code below without clicking any link.',
+          deliveryFeedback:
+            'A new 6-digit verification code has been dispatched to your email. Enter the code below without clicking any link.',
           providerConfigured: true,
         };
-      } catch (err: any) {
-        setError(err.message || 'Failed to resend verification code.');
+      } catch (err: unknown) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to resend verification code.',
+        );
         return { success: false };
       }
     }
 
     try {
+      setUsingLocalOtp(true);
       const data = await apiFetch('/auth/otp/send', {
         method: 'POST',
         body: JSON.stringify({
@@ -270,8 +464,10 @@ export const Register: React.FC = () => {
         providerConfigured: data.providerConfigured,
         mockCode: data.mockCode,
       };
-    } catch (err: any) {
-      setError(err.message || 'Failed to resend verification code.');
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to resend verification code.',
+      );
       return { success: false };
     }
   };
@@ -289,44 +485,63 @@ export const Register: React.FC = () => {
       password,
       confirmPassword,
       acceptedTerms: true,
-      bloodGroup,
+      bloodGroup: bloodGroup || undefined,
       allergies: allergies.trim() || undefined,
       emergencyContactName: emergencyContactName.trim() || undefined,
       emergencyContactPhone: emergencyContactPhone.trim() || undefined,
       medicalNotes: medicalNotes.trim() || undefined,
     };
 
-    if (verificationMethod === 'EMAIL' && isSupabaseConfigured() && supabase) {
+    if (!usingLocalOtp && verificationMethod === 'EMAIL' && isSupabaseConfigured() && supabase) {
       try {
-        const { data: verifyData, error: verifyError } = await supabase.auth.verifyOtp({
-          email: otpTargetIdentifier,
-          token: code.trim(),
-          type: 'signup',
-        });
+        // If OTP already verified in an earlier attempt and only backend sync failed,
+        // retry sync directly instead of re-verifying a consumed OTP.
+        let accessToken = pendingSyncToken;
+        let verifyError: { message: string } | null = null;
 
-        let accessToken = verifyData?.session?.access_token;
+        if (!accessToken) {
+          const { data: verifyData, error: otpErr } =
+            await supabase.auth.verifyOtp({
+              email: otpTargetIdentifier,
+              token: code.trim(),
+              type: 'signup',
+            });
+          verifyError = otpErr;
+          accessToken = verifyData?.session?.access_token || null;
 
-        // Resilient Fallback: If OTP confirmed the email but didn't return an access token, authenticate using password
-        if (!accessToken && !verifyError && verifyData?.user) {
-          const { data: signinData, error: signinError } = await supabase.auth.signInWithPassword({
-            email: otpTargetIdentifier,
-            password,
-          });
-          if (signinData?.session?.access_token) {
-            accessToken = signinData.session.access_token;
-          } else if (signinError) {
-            console.warn('[Supabase Auth] Fallback signInWithPassword notice:', signinError.message);
+          // Resilient Fallback: If OTP confirmed the email without returning an access token
+          if (!accessToken && !verifyError && verifyData?.user) {
+            const { data: signinData, error: signinError } =
+              await supabase.auth.signInWithPassword({
+                email: otpTargetIdentifier,
+                password,
+              });
+            if (signinData?.session?.access_token) {
+              accessToken = signinData.session.access_token;
+            } else if (signinError) {
+              console.warn(
+                '[Supabase Auth] Fallback signInWithPassword notice:',
+                signinError.message,
+              );
+            }
           }
         }
 
         if (verifyError || !accessToken) {
-          let errorMessage = 'Invalid or expired 6-digit verification code. Please check and try again.';
+          let errorMessage =
+            'Invalid or expired 6-digit verification code. Please check and try again.';
           if (verifyError) {
             const rawMsg = verifyError.message.toLowerCase();
             if (rawMsg.includes('expired')) {
-              errorMessage = 'The verification code has expired. Please tap "Resend code" to receive a new one.';
-            } else if (rawMsg.includes('invalid') || rawMsg.includes('token') || rawMsg.includes('otp')) {
-              errorMessage = 'Invalid verification code. Please enter the latest 6-digit code sent to your email.';
+              errorMessage =
+                'The verification code has expired. Please tap "Resend code" to receive a new one.';
+            } else if (
+              rawMsg.includes('invalid') ||
+              rawMsg.includes('token') ||
+              rawMsg.includes('otp')
+            ) {
+              errorMessage =
+                'Invalid verification code. Please enter the latest 6-digit code sent to your email.';
             } else {
               errorMessage = verifyError.message;
             }
@@ -336,12 +551,23 @@ export const Register: React.FC = () => {
           return;
         }
 
-        // Idempotently sync user profile with LifeLink backend
-        const syncedUser = await syncSupabaseSession(accessToken, registrationPayload);
+        // Idempotently sync user profile with LifeLink backend (preserve token if sync fails)
+        setPendingSyncToken(accessToken);
+        const syncedUser = await syncSupabaseSession(
+          accessToken,
+          registrationPayload,
+        );
+        setPendingSyncToken(null);
         setCreatedUser(syncedUser);
         setStage('SUCCESS');
-      } catch (syncErr: any) {
-        setError(syncErr?.message || 'Account verified, but profile synchronization failed. Please refresh.');
+      } catch (syncErr: unknown) {
+        const detail =
+          syncErr instanceof Error
+            ? syncErr.message
+            : 'Profile synchronization failed.';
+        setError(
+          `Email OTP verified, but LifeLink account sync did not complete: ${detail} Tap "Verify & Create Account" to retry without requesting a new OTP.`,
+        );
       } finally {
         setLoading(false);
       }
@@ -363,433 +589,65 @@ export const Register: React.FC = () => {
       login(data.token, data.user);
       setCreatedUser(data.user);
       setStage('SUCCESS');
-    } catch (err: any) {
-      setError(err.message || 'Invalid verification code. Please check and try again.');
-      if (err.remainingAttempts !== undefined) {
-        setRemainingAttempts(err.remainingAttempts);
+    } catch (err: unknown) {
+      const errObj = err as { message?: string; remainingAttempts?: number };
+      setError(
+        errObj?.message || 'Invalid verification code. Please check and try again.',
+      );
+      if (errObj?.remainingAttempts !== undefined) {
+        setRemainingAttempts(errObj.remainingAttempts);
       }
     } finally {
       setLoading(false);
     }
   };
 
+  let stageSlot: React.ReactNode = undefined;
+  if (stage === 'OTP') {
+    stageSlot = (
+      <OtpScreen
+        identifier={otpTargetIdentifier}
+        channel={verificationMethod}
+        purpose="REGISTRATION"
+        maskedRecipient={maskedRecipient}
+        initialCooldown={60}
+        initialExpiresIn={verificationMethod === 'EMAIL' ? 600 : 300}
+        providerConfigured={providerConfigured}
+        deliveryFeedback={deliveryFeedback}
+        mockCode={mockCode}
+        onVerify={handleVerifyOtp}
+        onResend={handleResendOtp}
+        onBackOrChange={() => {
+          setStage('FORM');
+          setError('');
+        }}
+        loading={loading}
+        error={error}
+        remainingAttempts={remainingAttempts}
+      />
+    );
+  } else if (stage === 'SUCCESS') {
+    stageSlot = (
+      <VerificationSuccess
+        userName={createdUser?.name || name}
+        role={createdUser?.role || 'PATIENT'}
+        verifiedChannel={verificationMethod}
+        onProceed={() => navigate('/patient')}
+        autoProceedSeconds={3}
+      />
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-between selection:bg-teal-500/20 transition-colors">
-      {/* Top Header */}
-      <header className="max-w-6xl w-full mx-auto px-6 py-6 flex items-center justify-between">
-        <Link to="/" className="flex items-center gap-3 group">
-          <div className="w-9 h-9 rounded-xl bg-teal-600 flex items-center justify-center text-white shadow-md shadow-teal-600/30 group-hover:scale-105 transition-transform">
-            <ShieldAlert className="w-5 h-5" />
-          </div>
-          <span className="text-lg font-black tracking-tight uppercase font-mono">LifeLink</span>
-        </Link>
-        <div className="flex items-center gap-4">
-          <ThemeToggle />
-          <Link to="/login" className="text-xs font-semibold text-teal-600 dark:text-teal-400 hover:underline">
-            Already have an account? Sign In
-          </Link>
-        </div>
-      </header>
-
-      {/* Main Content Area */}
-      <main className="max-w-2xl w-full mx-auto px-6 py-6">
-        {/* STAGE 1: REGISTRATION FORM */}
-        {stage === 'FORM' && (
-          <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-3xl p-6 sm:p-10 shadow-xl shadow-slate-950/5">
-            {/* Header */}
-            <div className="text-center mb-8">
-              <div className="inline-flex items-center gap-2 px-3 py-1 bg-teal-50 dark:bg-teal-950/50 text-teal-700 dark:text-teal-300 rounded-full text-xs font-semibold mb-3 border border-teal-100 dark:border-teal-900/60">
-                <ShieldCheck className="w-3.5 h-3.5 text-teal-600" />
-                <span>Verified Patient Enrollment</span>
-              </div>
-              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-100">
-                Create Your LifeLink Account
-              </h1>
-              <p className="mt-2 text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                Secure access to emergency medical dispatch, real-time ambulance tracking, and emergency health profiles.
-              </p>
-            </div>
-
-            {error && (
-              <div className="mb-6 p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 flex items-start gap-3 text-xs sm:text-sm text-rose-700 dark:text-rose-400">
-                <AlertCircle className="w-5 h-5 shrink-0 text-rose-500 mt-0.5" />
-                <span>{error}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleInitiateRegistration} className="space-y-6">
-              {/* Full Legal Name */}
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                  Full Legal Name *
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    required
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="e.g. Ananya Deshmukh"
-                    className="w-full h-11 pl-10 pr-4 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-slate-900 dark:text-slate-100"
-                  />
-                  <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                </div>
-              </div>
-
-              {/* Email & Phone Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* Email Address */}
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                    Email Address *
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="email"
-                      required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="name@example.com"
-                      className="w-full h-11 pl-10 pr-4 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-slate-900 dark:text-slate-100"
-                    />
-                    <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                  </div>
-                </div>
-
-                {/* Mobile Phone with Country Code */}
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                    Mobile Phone {verificationMethod === 'PHONE' ? '*' : '(Recommended)'}
-                  </label>
-                  <div className="flex gap-2">
-                    <select
-                      value={countryCode}
-                      onChange={(e) => setCountryCode(e.target.value)}
-                      className="h-11 px-2.5 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono outline-none focus:border-teal-500 text-slate-800 dark:text-slate-200"
-                    >
-                      {COUNTRY_CODES.map((c) => (
-                        <option key={c.code} value={c.code}>
-                          {c.flag} {c.code}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="relative flex-1">
-                      <input
-                        type="tel"
-                        value={rawPhone}
-                        onChange={(e) => setRawPhone(e.target.value.replace(/[^0-9]/g, ''))}
-                        placeholder="98765 43210"
-                        className="w-full h-11 pl-10 pr-4 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-mono outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-slate-900 dark:text-slate-100"
-                      />
-                      <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Verification Method Selection Cards */}
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-                  Choose Preferred Verification Method *
-                </label>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {/* Option A: Email OTP */}
-                  <button
-                    type="button"
-                    onClick={() => setVerificationMethod('EMAIL')}
-                    className={`p-4 rounded-2xl border text-left transition-all flex items-start gap-3 cursor-pointer ${
-                      verificationMethod === 'EMAIL'
-                        ? 'border-teal-500 bg-teal-50/50 dark:bg-teal-950/30 ring-2 ring-teal-500/20 shadow-sm'
-                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 bg-slate-50/50 dark:bg-slate-850'
-                    }`}
-                  >
-                    <div className={`p-2.5 rounded-xl ${verificationMethod === 'EMAIL' ? 'bg-teal-600 text-white' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'}`}>
-                      <Mail className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <div className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                        <span>Email OTP</span>
-                        {verificationMethod === 'EMAIL' && (
-                          <span className="text-[10px] bg-teal-100 dark:bg-teal-900 text-teal-700 dark:text-teal-300 font-semibold px-1.5 py-0.5 rounded">
-                            Selected
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-normal">
-                        Receive 6-digit code in your email inbox. Instant delivery.
-                      </p>
-                    </div>
-                  </button>
-
-                  {/* Option B: SMS Phone OTP */}
-                  <button
-                    type="button"
-                    onClick={() => setVerificationMethod('PHONE')}
-                    className={`p-4 rounded-2xl border text-left transition-all flex items-start gap-3 cursor-pointer ${
-                      verificationMethod === 'PHONE'
-                        ? 'border-emerald-500 bg-emerald-50/50 dark:bg-emerald-950/30 ring-2 ring-emerald-500/20 shadow-sm'
-                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 bg-slate-50/50 dark:bg-slate-850'
-                    }`}
-                  >
-                    <div className={`p-2.5 rounded-xl ${verificationMethod === 'PHONE' ? 'bg-emerald-600 text-white' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'}`}>
-                      <Smartphone className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <div className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                        <span>SMS Phone OTP</span>
-                        {verificationMethod === 'PHONE' && (
-                          <span className="text-[10px] bg-emerald-100 dark:bg-emerald-900 text-emerald-700 dark:text-emerald-300 font-semibold px-1.5 py-0.5 rounded">
-                            Selected
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-normal">
-                        Receive 6-digit code on your mobile phone via SMS.
-                      </p>
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Password & Confirm Password */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                    Create Password *
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••••••"
-                      className="w-full h-11 pl-10 pr-10 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-slate-900 dark:text-slate-100"
-                    />
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-600"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                    Confirm Password *
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showConfirmPassword ? 'text' : 'password'}
-                      required
-                      value={confirmPassword}
-                      onChange={(e) => setConfirmPassword(e.target.value)}
-                      placeholder="••••••••••••"
-                      className="w-full h-11 pl-10 pr-10 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl text-sm outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 text-slate-900 dark:text-slate-100"
-                    />
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                    <button
-                      type="button"
-                      onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                      className="absolute right-3.5 top-3.5 text-slate-400 hover:text-slate-600"
-                    >
-                      {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Password Policy Live Status */}
-              <div className="p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-100 dark:border-slate-800 text-xs space-y-1">
-                <div className={`flex items-center gap-1.5 ${isPasswordLongEnough ? 'text-teal-600 dark:text-teal-400' : 'text-slate-400'}`}>
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Minimum 12 characters (LifeLink security policy)</span>
-                </div>
-                <div className={`flex items-center gap-1.5 ${doPasswordsMatch ? 'text-teal-600 dark:text-teal-400' : 'text-slate-400'}`}>
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Passwords match</span>
-                </div>
-              </div>
-
-              {/* Collapsible Emergency Medical Profile */}
-              <div className="border border-slate-200/80 dark:border-slate-800 rounded-2xl overflow-hidden bg-slate-50/50 dark:bg-slate-850/50">
-                <button
-                  type="button"
-                  onClick={() => setShowMedicalProfile(!showMedicalProfile)}
-                  className="w-full p-4 text-left flex items-center justify-between hover:bg-slate-100/50 dark:hover:bg-slate-800/50 transition-colors"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <Heart className="w-4 h-4 text-rose-500" />
-                    <div>
-                      <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                        Emergency Health Profile (Optional)
-                      </span>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Blood group, critical allergies & emergency contacts for first responders.
-                      </p>
-                    </div>
-                  </div>
-                  {showMedicalProfile ? (
-                    <ChevronUp className="w-4 h-4 text-slate-400" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4 text-slate-400" />
-                  )}
-                </button>
-
-                {showMedicalProfile && (
-                  <div className="p-4 pt-0 space-y-3 border-t border-slate-200/50 dark:border-slate-800">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          Blood Group
-                        </label>
-                        <select
-                          value={bloodGroup}
-                          onChange={(e) => setBloodGroup(e.target.value)}
-                          className="w-full h-10 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs outline-none focus:border-teal-500"
-                        >
-                          {['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'UNKNOWN'].map((bg) => (
-                            <option key={bg} value={bg}>
-                              {bg}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          Known Drug/Food Allergies
-                        </label>
-                        <input
-                          type="text"
-                          value={allergies}
-                          onChange={(e) => setAllergies(e.target.value)}
-                          placeholder="e.g. Penicillin, Aspirin, Latex"
-                          className="w-full h-10 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs outline-none focus:border-teal-500"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          Emergency Contact Name
-                        </label>
-                        <input
-                          type="text"
-                          value={emergencyContactName}
-                          onChange={(e) => setEmergencyContactName(e.target.value)}
-                          placeholder="e.g. Rohan Deshmukh (Brother)"
-                          className="w-full h-10 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs outline-none focus:border-teal-500"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                          Emergency Contact Phone
-                        </label>
-                        <input
-                          type="tel"
-                          value={emergencyContactPhone}
-                          onChange={(e) => setEmergencyContactPhone(e.target.value)}
-                          placeholder="+91 98765 00002"
-                          className="w-full h-10 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono outline-none focus:border-teal-500"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                        Medical Notes (Conditions, Inhalers, Implants)
-                      </label>
-                      <input
-                        type="text"
-                        value={medicalNotes}
-                        onChange={(e) => setMedicalNotes(e.target.value)}
-                        placeholder="e.g. Asthmatic, carries inhaler. Diabetic type-2."
-                        className="w-full h-10 px-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs outline-none focus:border-teal-500"
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Terms and Privacy Consent */}
-              <div className="flex items-start gap-2.5 pt-1">
-                <input
-                  type="checkbox"
-                  id="acceptedTerms"
-                  checked={acceptedTerms}
-                  onChange={(e) => setAcceptedTerms(e.target.checked)}
-                  className="mt-1 w-4 h-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer"
-                />
-                <label htmlFor="acceptedTerms" className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed cursor-pointer">
-                  I agree to the <span className="text-teal-600 dark:text-teal-400 font-semibold underline">LifeLink Emergency Terms of Service</span> and consent to my emergency health data being shared with verified dispatchers and paramedics during critical medical responses.
-                </label>
-              </div>
-
-              {/* Submit Action */}
-              <button
-                type="submit"
-                disabled={loading || !acceptedTerms || !isPasswordLongEnough || !doPasswordsMatch}
-                className="w-full h-12 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs uppercase tracking-wider transition-all shadow-md shadow-teal-600/20 active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed"
-              >
-                {loading ? (
-                  <div className="flex items-center gap-2">
-                    <HeartbeatLoader size="small" />
-                    <span>Preparing Verification...</span>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2">
-                    <span>Continue to {verificationMethod === 'EMAIL' ? 'Email' : 'SMS'} Verification</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </div>
-                )}
-              </button>
-            </form>
-          </div>
-        )}
-
-        {/* STAGE 2: DEDICATED 6-DIGIT OTP SCREEN */}
-        {stage === 'OTP' && (
-          <OtpScreen
-            identifier={otpTargetIdentifier}
-            channel={verificationMethod}
-            purpose="REGISTRATION"
-            maskedRecipient={maskedRecipient}
-            initialCooldown={60}
-            initialExpiresIn={verificationMethod === 'EMAIL' ? 600 : 300}
-            providerConfigured={providerConfigured}
-            deliveryFeedback={deliveryFeedback}
-            mockCode={mockCode}
-            onVerify={handleVerifyOtp}
-            onResend={handleResendOtp}
-            onBackOrChange={() => setStage('FORM')}
-            loading={loading}
-            error={error}
-            remainingAttempts={remainingAttempts}
-          />
-        )}
-
-        {/* STAGE 3: VERIFICATION SUCCESS */}
-        {stage === 'SUCCESS' && (
-          <VerificationSuccess
-            userName={createdUser?.name || name}
-            role={createdUser?.role || 'PATIENT'}
-            verifiedChannel={verificationMethod}
-            onProceed={() => navigate('/patient')}
-            autoProceedSeconds={3}
-          />
-        )}
-      </main>
-
-      {/* Footer */}
-      <footer className="max-w-6xl w-full mx-auto px-6 py-6 text-center text-xs text-slate-400 dark:text-slate-600">
-        &copy; {new Date().getFullYear()} LifeLink Emergency Network. Certified DPDP & HIPAA compliant.
-      </footer>
-    </div>
+    <SignUpPage
+      values={formValues}
+      countryCodes={COUNTRY_CODES}
+      onChange={handleFieldChange}
+      onSubmit={handleInitiateRegistration}
+      loading={loading}
+      error={error}
+      stageSlot={stageSlot}
+    />
   );
 };
 

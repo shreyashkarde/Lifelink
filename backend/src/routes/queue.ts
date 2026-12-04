@@ -21,7 +21,11 @@ router.get('/', authenticate, async (req: AuthRequest, res) => {
       if (hospital) {
         entries = await prisma.queueEntry.findMany({
           where: { hospitalId: hospital.id },
-          include: { patient: true },
+          include: {
+            patient: {
+              select: { id: true, name: true, phone: true },
+            },
+          },
           orderBy: { queuePosition: 'asc' },
         });
       }
@@ -174,7 +178,9 @@ router.post('/walkin', authenticate, async (req: AuthRequest, res) => {
         priority: (priority as QueuePriority) || QueuePriority.STANDARD,
       },
       include: {
-        patient: true,
+        patient: {
+          select: { id: true, name: true, phone: true },
+        },
       },
     });
 
@@ -220,7 +226,9 @@ router.put('/:id', authenticate, async (req: AuthRequest, res) => {
         queuePosition: queuePosition !== undefined ? parseInt(queuePosition) : undefined,
       },
       include: {
-        patient: true,
+        patient: {
+          select: { id: true, name: true, phone: true },
+        },
       },
     });
 

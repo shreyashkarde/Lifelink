@@ -3,6 +3,8 @@ import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
 import { LeafletMap } from '../components/LeafletMap';
+import { isValidCoordinate } from '../services/locationService';
+import { useNetworkStatus } from '../hooks/useNetworkStatus';
 import { ViewOnMap } from '../components/ViewOnMap';
 import { searchAddress, type GeocodingResult } from '../utils/geocodingAdapter';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
@@ -77,7 +79,8 @@ import {
 export const PatientDashboard: React.FC = () => {
   const location = useLocation();
   const { user, logout, apiFetch, updateUser } = useAuth();
-  const { socket } = useSocket();
+  const { socket, connected: socketConnected, reconnect: reconnectSocket } = useSocket();
+  const { isOnline, isServerReachable, checkConnection } = useNetworkStatus();
 
   // Localization language selection
   const [lang, setLang] = useState<SupportedLanguage>(() => {
@@ -89,14 +92,17 @@ export const PatientDashboard: React.FC = () => {
     localStorage.setItem('lifelink_lang', newLang);
   };
 
-  // Coordinates (default to Nagpur Pilot Zone, Maharashtra, India)
+  // Coordinates (default Nagpur reference for map browsing only until GPS or manual pickup is confirmed)
   const [lat, setLat] = useState(21.1458);
   const [lng, setLng] = useState(79.0882);
+  const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
+  const [locError, setLocError] = useState<string | null>(null);
+  const [locationSource, setLocationSource] = useState<'NONE' | 'DEVICE_GPS' | 'MANUAL'>('NONE');
   const [locLoading, setLocLoading] = useState(false);
   const [manualInput, setManualInput] = useState(false);
 
   // Module A: Map, Geolocation, Nearby Hospitals, and Hospital-linked Ambulances
-  const [geoPermission, setGeoPermission] = useState<'PROMPT' | 'GRANTED' | 'DENIED'>('PROMPT');
+  const [geoPermission, setGeoPermission] = useState<'PROMPT' | 'GRANTED' | 'DENIED' | 'UNAVAILABLE'>('PROMPT');
   const [nearbyHospitalsMap, setNearbyHospitalsMap] = useState<any[]>([]);
   const [verifiedAmbulanceProviders, setVerifiedAmbulanceProviders] = useState<any[]>([]);
   const [loadingHospitalsMap, setLoadingHospitalsMap] = useState(false);
@@ -113,7 +119,7 @@ export const PatientDashboard: React.FC = () => {
   // Feature 5: 10-Second Cancellable SOS Delay state
   const [sosCountdownActive, setSosCountdownActive] = useState(false);
   const [sosCountdown, setSosCountdown] = useState(10);
-  const executeSOSRef = React.useRef<() => void>(() => {});
+  const executeSOSRef = React.useRef<() => void>(() => { });
 
   // Symptom routing states
   const [symptoms, setSymptoms] = useState('');
@@ -141,6 +147,9 @@ export const PatientDashboard: React.FC = () => {
   const [driverLocation, setDriverLocation] = useState<[number, number] | null>(null);
   const [driverLocationTimestamp, setDriverLocationTimestamp] = useState<number | null>(null);
   const [driverLocationStatus, setDriverLocationStatus] = useState<'LIVE' | 'STALE' | 'OFFLINE'>('LIVE');
+  const [isSimulatedLocation, setIsSimulatedLocation] = useState(false);
+  const driverLocationTimestampRef = React.useRef<number | null>(null);
+  const activeTripIdRef = React.useRef<string | null>(null);
 
   // Network Resilience & Safe Emergency Fallback
   const [sosUnconfirmedModalOpen, setSosUnconfirmedModalOpen] = useState(false);
@@ -151,6 +160,7 @@ export const PatientDashboard: React.FC = () => {
   const [activeTab, setActiveTab] = useState<DashboardTab>('HOME');
   const [tripsHistory, setTripsHistory] = useState<any[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [selectedTripDetail, setSelectedTripDetail] = useState<any | null>(null);
 
 
   // Diagnostic ping test states
@@ -250,36 +260,12 @@ export const PatientDashboard: React.FC = () => {
   const handleSelectAddress = (item: GeocodingResult) => {
     setLat(item.lat);
     setLng(item.lng);
+    setLocationSource('MANUAL');
+    setGpsAccuracy(null);
+    setLocError(null);
     setAddressQuery(item.displayName.split(',')[0]);
     setAddressResults([]);
     fetchHospitalsForMap(item.lat, item.lng);
-  };
-
-  // Geolocation auto detect & initial hospital radar fetch
-  useEffect(() => {
-    detectLocation();
-    fetchHospitalsForMap(lat, lng);
-  }, []);
-
-  const detectLocation = () => {
-    if (navigator.geolocation) {
-      setLocLoading(true);
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          setLat(pos.coords.latitude);
-          setLng(pos.coords.longitude);
-          setLocLoading(false);
-          fetchHospitalsForMap(pos.coords.latitude, pos.coords.longitude);
-        },
-        () => {
-          setLocLoading(false);
-          fetchHospitalsForMap(lat, lng);
-        },
-        { enableHighAccuracy: true, timeout: 5000 }
-      );
-    } else {
-      fetchHospitalsForMap(lat, lng);
-    }
   };
 
   // Fetch active emergency requests
@@ -288,12 +274,31 @@ export const PatientDashboard: React.FC = () => {
       const trip = await apiFetch('/requests/active');
       if (trip) {
         setActiveTrip(trip);
-        if (trip.driver?.ambulance) {
-          setDriverLocation([trip.driver.ambulance.currentLat, trip.driver.ambulance.currentLng]);
+        activeTripIdRef.current = trip.id;
+        setIsSimulatedLocation(false);
+        const amb = trip.ambulance || trip.driver?.ambulance;
+        const lastPing = amb?.lastUpdated ? new Date(amb.lastUpdated).getTime() : 0;
+        const isFresh = lastPing > 0 && Date.now() - lastPing <= 30 * 60 * 1000;
+        const hasAssignedDriver = Boolean(trip.driverId || trip.driver);
+        const hasRealGpsMovedOrPinged = !trip.isDemo || (amb?.movementStatus && amb.movementStatus !== 'BASE_STATION');
+        if (hasAssignedDriver && isValidCoordinate(amb?.currentLat, amb?.currentLng) && isFresh && hasRealGpsMovedOrPinged) {
+          setDriverLocation([amb.currentLat, amb.currentLng]);
+          const ts = lastPing || Date.now();
+          setDriverLocationTimestamp(ts);
+          driverLocationTimestampRef.current = ts;
+          setDriverLocationStatus('LIVE');
+        } else {
+          setDriverLocation(null);
+          setDriverLocationTimestamp(null);
+          driverLocationTimestampRef.current = null;
         }
       } else {
         setActiveTrip(null);
+        activeTripIdRef.current = null;
         setDriverLocation(null);
+        setDriverLocationTimestamp(null);
+        driverLocationTimestampRef.current = null;
+        setIsSimulatedLocation(false);
       }
     } catch (err) {
       console.error('Error fetching active trip:', err);
@@ -323,39 +328,62 @@ export const PatientDashboard: React.FC = () => {
   }, [activeTab]);
 
 
-  // Module A: Geolocation & Hospital / Ambulance Map handlers
-  const requestPatientLocation = () => {
+  // Module A: Geolocation & Hospital / Ambulance Map handlers (single authoritative detector)
+  const requestPatientLocation = useCallback(() => {
     if (typeof window !== 'undefined' && window.isSecureContext === false && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
       console.warn('Patient location blocked: Insecure context (HTTP over LAN). Localhost or HTTPS is required by browser security.');
       setGeoPermission('DENIED');
+      setLocError('Browser GPS requires HTTPS or localhost. Please search an address, select a landmark, or tap the map.');
       fetchHospitalsForMap(lat, lng);
       return;
     }
     if (!navigator.geolocation) {
-      setGeoPermission('DENIED');
+      setGeoPermission('UNAVAILABLE');
+      setLocError('Geolocation is unavailable in this browser. Search an address, pick a landmark, or tap the map.');
       fetchHospitalsForMap(lat, lng);
       return;
     }
     setLocLoading(true);
+    setLocError(null);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const uLat = pos.coords.latitude;
         const uLng = pos.coords.longitude;
-        setLat(uLat);
-        setLng(uLng);
-        setGeoPermission('GRANTED');
+        if (isValidCoordinate(uLat, uLng)) {
+          setLat(uLat);
+          setLng(uLng);
+          setGpsAccuracy(typeof pos.coords.accuracy === 'number' && !isNaN(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null);
+          setGeoPermission('GRANTED');
+          setLocationSource('DEVICE_GPS');
+          setLocError(null);
+          fetchHospitalsForMap(uLat, uLng);
+        } else {
+          setGeoPermission('UNAVAILABLE');
+          setLocError('Invalid GPS coordinates returned by device. Please pick a pickup address or landmark.');
+          fetchHospitalsForMap(lat, lng);
+        }
         setLocLoading(false);
-        fetchHospitalsForMap(uLat, uLng);
       },
       (err) => {
-        console.warn('Patient location permission denied:', err.message);
-        setGeoPermission('DENIED');
+        console.warn('Patient location error:', err.message);
+        if (err.code === 1) {
+          setGeoPermission('DENIED');
+          setLocError('Location permission denied. Allow browser location access or choose a pickup address / landmark below.');
+        } else if (err.code === 3) {
+          setGeoPermission('UNAVAILABLE');
+          setLocError('GPS fix timed out. Retry GPS or choose a pickup address / landmark manually.');
+        } else {
+          setGeoPermission('UNAVAILABLE');
+          setLocError('Device GPS position unavailable. Choose a pickup address / landmark manually.');
+        }
         setLocLoading(false);
         fetchHospitalsForMap(lat, lng);
       },
-      { timeout: 8000, enableHighAccuracy: false }
+      { timeout: 8000, enableHighAccuracy: true }
     );
-  };
+  }, [lat, lng]);
+
+  const detectLocation = requestPatientLocation;
 
   const fetchHospitalsForMap = async (uLat: number, uLng: number) => {
     setLoadingHospitalsMap(true);
@@ -444,60 +472,180 @@ export const PatientDashboard: React.FC = () => {
     return () => clearInterval(interval);
   }, [lat, lng, activeTrip]);
 
-  // Sockets Event listeners
+  // Sockets Event listeners (canonical + legacy events)
   useEffect(() => {
     if (!socket) return;
 
-    socket.on('sos:initiated', (data: { request: any; hospital: any }) => {
+    const clearSosWatchdog = () => {
       if (sosTimeoutRef.current) {
         clearTimeout(sosTimeoutRef.current);
         sosTimeoutRef.current = null;
       }
-      setActiveTrip(data.request);
-      setTriggering(false);
-    });
+    };
 
-    socket.on('sos:no_ambulance', (data: { message: string; officialEmergencyNumber?: string }) => {
-      if (sosTimeoutRef.current) {
-        clearTimeout(sosTimeoutRef.current);
-        sosTimeoutRef.current = null;
+    const handleSosInitiated = (data: { request?: any; isSimulated?: boolean }) => {
+      clearSosWatchdog();
+      if (data?.request) {
+        setActiveTrip(data.request);
+        activeTripIdRef.current = data.request.id;
+        setIsSimulatedLocation(Boolean(data.isSimulated));
+      } else {
+        fetchActiveRequest();
       }
       setTriggering(false);
-      setSosUnconfirmedReason(data.message || 'No active ambulances are available. Please dial 112 directly.');
+    };
+
+    const handleNoAmbulance = (data: { message?: string; officialEmergencyNumber?: string }) => {
+      clearSosWatchdog();
+      setTriggering(false);
+      setActiveTrip(null);
+      activeTripIdRef.current = null;
+      setDriverLocation(null);
+      setDriverLocationTimestamp(null);
+      driverLocationTimestampRef.current = null;
+      setSosUnconfirmedReason(
+        data?.message || 'No eligible LifeLink ambulances are currently available nearby. Please dial 112 directly.'
+      );
       setSosUnconfirmedModalOpen(true);
-    });
+    };
 
-    socket.on('request:accepted', (data: any) => {
-      setActiveTrip(data.request);
-      setDriverLocation([data.lat, data.lng]);
-      setDriverLocationTimestamp(Date.now());
-      setDriverLocationStatus('LIVE');
-    });
+    const handleTripAccepted = (data: any) => {
+      clearSosWatchdog();
+      setTriggering(false);
+      const nextReq = data?.request;
+      if (nextReq) {
+        setActiveTrip((prev: any) =>
+          prev && prev.id === nextReq.id
+            ? {
+              ...prev,
+              ...nextReq,
+              driver: nextReq.driver || prev.driver,
+              ambulance: nextReq.ambulance || prev.ambulance,
+              hospital: nextReq.hospital || prev.hospital,
+              trip: nextReq.trip || prev.trip,
+            }
+            : nextReq
+        );
+        activeTripIdRef.current = nextReq.id;
+      } else if (data?.requestId) {
+        activeTripIdRef.current = data.requestId;
+        setActiveTrip((prev: any) =>
+          prev
+            ? {
+              ...prev,
+              status: 'ACCEPTED',
+              driverId: data.driverId || prev.driverId,
+              driver: data.driverName
+                ? {
+                  id: data.driverId,
+                  name: data.driverName,
+                  phone: data.driverPhone,
+                  ambulance: { vehicleNumber: data.vehicleNumber, ambulanceType: data.ambulanceType },
+                }
+                : prev.driver,
+              ambulance: data.vehicleNumber
+                ? { id: data.ambulanceId, vehicleNumber: data.vehicleNumber, ambulanceType: data.ambulanceType }
+                : prev.ambulance,
+              hospital: data.hospitalName ? { id: data.hospitalId, name: data.hospitalName } : prev.hospital,
+            }
+            : prev
+        );
+        fetchActiveRequest();
+      }
 
-    socket.on('trip:status_changed', (data: any) => {
-      const request = data.request;
-      if (request.status === 'COMPLETED' || request.status === 'REJECTED') {
-        setActiveTrip(null);
+      const incomingLat = data?.lat ?? data?.currentLat;
+      const incomingLng = data?.lng ?? data?.currentLng;
+      const isSim = Boolean(data?.isSimulated);
+      setIsSimulatedLocation(isSim);
+      if (isValidCoordinate(incomingLat, incomingLng)) {
+        const ts = Date.now();
+        setDriverLocation([incomingLat, incomingLng]);
+        setDriverLocationTimestamp(ts);
+        driverLocationTimestampRef.current = ts;
+        setDriverLocationStatus('LIVE');
+      } else {
         setDriverLocation(null);
         setDriverLocationTimestamp(null);
-        setActiveTab('HISTORY');
-      } else {
-        setActiveTrip(request);
+        driverLocationTimestampRef.current = null;
       }
-    });
+    };
 
-    const handleAmbulanceLocation = (data: { driverId?: string; lat: number; lng: number; speedKmH?: number; movementStatus?: string; timestamp?: string }) => {
-      const incomingTime = data.timestamp ? new Date(data.timestamp).getTime() : Date.now();
-      // Drop out-of-order packets
-      if (driverLocationTimestamp && incomingTime < driverLocationTimestamp) {
+    const handleTripStatusChanged = (data: any) => {
+      const incomingReq = data?.request;
+      const status = incomingReq?.status || data?.status;
+      if (!status) return;
+
+      if (status === 'COMPLETED' || status === 'REJECTED' || status === 'CANCELLED') {
+        setActiveTrip(null);
+        activeTripIdRef.current = null;
+        setDriverLocation(null);
+        setDriverLocationTimestamp(null);
+        driverLocationTimestampRef.current = null;
+        setIsSimulatedLocation(false);
+        setActiveTab('HISTORY');
         return;
       }
 
-      setDriverLocation([data.lat, data.lng]);
-      setDriverLocationTimestamp(incomingTime);
-      setDriverLocationStatus('LIVE');
+      if (incomingReq) {
+        setActiveTrip((prev: any) =>
+          prev && prev.id === incomingReq.id
+            ? {
+              ...prev,
+              ...incomingReq,
+              driver: incomingReq.driver || prev.driver,
+              ambulance: incomingReq.ambulance || prev.ambulance,
+              hospital: incomingReq.hospital || prev.hospital,
+              trip: incomingReq.trip || prev.trip,
+            }
+            : incomingReq
+        );
+      } else {
+        setActiveTrip((prev: any) => (prev ? { ...prev, status } : prev));
+        fetchActiveRequest();
+      }
+    };
 
-      if (data.driverId) {
+    const handleTerminalClear = () => {
+      clearSosWatchdog();
+      setTriggering(false);
+      setActiveTrip(null);
+      activeTripIdRef.current = null;
+      setDriverLocation(null);
+      setDriverLocationTimestamp(null);
+      driverLocationTimestampRef.current = null;
+      setIsSimulatedLocation(false);
+    };
+
+    const handleAmbulanceLocation = (data: {
+      driverId?: string;
+      requestId?: string | null;
+      lat: number;
+      lng: number;
+      speedKmH?: number;
+      movementStatus?: string;
+      timestamp?: string;
+      isDemo?: boolean;
+      isSimulated?: boolean;
+    }) => {
+      if (!isValidCoordinate(data?.lat, data?.lng)) return;
+
+      const incomingTime = data.timestamp ? new Date(data.timestamp).getTime() : Date.now();
+      const prevTs = driverLocationTimestampRef.current;
+      // Drop out-of-order packets using ref so listener never captures stale null
+      if (prevTs && incomingTime < prevTs) {
+        return;
+      }
+
+      const matchesActive = !data.requestId || !activeTripIdRef.current || data.requestId === activeTripIdRef.current;
+      if (matchesActive) {
+        setDriverLocation([data.lat, data.lng]);
+        setDriverLocationTimestamp(incomingTime);
+        driverLocationTimestampRef.current = incomingTime;
+        setDriverLocationStatus('LIVE');
+        setIsSimulatedLocation(Boolean(data.isSimulated));
+      }
+
+      if (data.driverId && !data.isSimulated && !data.isDemo) {
         setNearbyAmbulances((prev) =>
           prev.map((amb) => {
             if (amb.driverId === data.driverId) {
@@ -515,14 +663,7 @@ export const PatientDashboard: React.FC = () => {
       }
     };
 
-    socket.on('driver:location_changed', handleAmbulanceLocation);
-    socket.on('ambulance:location', handleAmbulanceLocation);
-
-    socket.on('connect', () => {
-      fetchActiveRequest();
-    });
-
-    socket.on('hospital:bay_assigned', (data: { requestId: string; assignedBay: string; doctorName?: string; hospitalName?: string }) => {
+    const handleBayAssigned = (data: { requestId: string; assignedBay: string; doctorName?: string; hospitalName?: string }) => {
       setActiveTrip((prev: any) => {
         if (prev && prev.id === data.requestId) {
           return {
@@ -534,31 +675,90 @@ export const PatientDashboard: React.FC = () => {
         }
         return prev;
       });
-    });
+    };
 
-
-    socket.on('sos:error', (err: { message: string }) => {
-      if (sosTimeoutRef.current) {
-        clearTimeout(sosTimeoutRef.current);
-        sosTimeoutRef.current = null;
-      }
+    const handleSosError = (err: { message?: string }) => {
+      clearSosWatchdog();
       setTriggering(false);
-      setSosUnconfirmedReason(err.message || 'Emergency dispatch could not be confirmed.');
+      fetchActiveRequest();
+      setSosUnconfirmedReason(err?.message || 'Emergency dispatch could not be confirmed.');
       setSosUnconfirmedModalOpen(true);
+    };
+
+    socket.on('sos:initiated', handleSosInitiated);
+    socket.on('emergency_created', handleSosInitiated);
+    socket.on('driver_notified', () => fetchActiveRequest());
+    socket.on('sos:no_ambulance', handleNoAmbulance);
+    socket.on('emergency:no_ambulance', handleNoAmbulance);
+    socket.on('request:accepted', handleTripAccepted);
+    socket.on('dispatch:accepted', handleTripAccepted);
+    socket.on('driver_accepted', handleTripAccepted);
+    socket.on('driver_assigned', handleTripAccepted);
+    socket.on('trip:status_changed', handleTripStatusChanged);
+    socket.on('emergency_completed', () => {
+      handleTerminalClear();
+      setActiveTab('HISTORY');
     });
+    socket.on('emergency:cancelled', handleTerminalClear);
+    socket.on('emergency_cancelled', handleTerminalClear);
+    socket.on('driver:location_changed', handleAmbulanceLocation);
+    socket.on('ambulance:location', handleAmbulanceLocation);
+    socket.on('driver_location_updated', handleAmbulanceLocation);
+    socket.on('connect', fetchActiveRequest);
+    socket.on('hospital:bay_assigned', handleBayAssigned);
+    socket.on('sos:error', handleSosError);
 
     return () => {
-      socket.off('sos:initiated');
-      socket.off('request:accepted');
-      socket.off('trip:status_changed');
+      socket.off('sos:initiated', handleSosInitiated);
+      socket.off('emergency_created', handleSosInitiated);
+      socket.off('driver_notified');
+      socket.off('sos:no_ambulance', handleNoAmbulance);
+      socket.off('emergency:no_ambulance', handleNoAmbulance);
+      socket.off('request:accepted', handleTripAccepted);
+      socket.off('dispatch:accepted', handleTripAccepted);
+      socket.off('driver_accepted', handleTripAccepted);
+      socket.off('driver_assigned', handleTripAccepted);
+      socket.off('trip:status_changed', handleTripStatusChanged);
+      socket.off('emergency_completed');
+      socket.off('emergency:cancelled', handleTerminalClear);
+      socket.off('emergency_cancelled', handleTerminalClear);
       socket.off('driver:location_changed', handleAmbulanceLocation);
       socket.off('ambulance:location', handleAmbulanceLocation);
-      socket.off('connect');
-      socket.off('hospital:bay_assigned');
-      socket.off('sos:error');
-      socket.off('sos:no_ambulance');
+      socket.off('driver_location_updated', handleAmbulanceLocation);
+      socket.off('connect', fetchActiveRequest);
+      socket.off('hospital:bay_assigned', handleBayAssigned);
+      socket.off('sos:error', handleSosError);
     };
-  }, [socket, activeTab, fetchActiveRequest]);
+  }, [socket, fetchActiveRequest]);
+
+  // Bounded polling reconciliation when active trip is awaiting driver OR socket is temporarily disconnected
+  useEffect(() => {
+    if (!activeTrip) return;
+    const statusUpper = String(activeTrip.status || '').toUpperCase();
+    const isSearchingOrOffered = ['SEARCHING', 'OFFERED', 'PENDING', 'REQUESTED'].includes(statusUpper);
+    if (socketConnected && !isSearchingOrOffered) return;
+
+    const timer = setInterval(() => {
+      fetchActiveRequest();
+      if (activeTrip?.trip?.id && !socketConnected) {
+        apiFetch(`/v1/sos/trips/${activeTrip.trip.id}/location`)
+          .then((loc: any) => {
+            const hasLiveFix = !loc.isDemo || (loc.movementStatus && loc.movementStatus !== 'BASE_STATION' && loc.movementStatus !== 'UNKNOWN');
+            if (loc?.success && isValidCoordinate(loc.currentLat, loc.currentLng) && loc.ageSeconds <= 1800 && hasLiveFix) {
+              const ts = loc.lastUpdated ? new Date(loc.lastUpdated).getTime() : Date.now();
+              setDriverLocation([loc.currentLat, loc.currentLng]);
+              setDriverLocationTimestamp(ts);
+              driverLocationTimestampRef.current = ts;
+              setDriverLocationStatus('LIVE');
+              setIsSimulatedLocation(false);
+            }
+          })
+          .catch(() => { });
+      }
+    }, 6000);
+
+    return () => clearInterval(timer);
+  }, [activeTrip, socketConnected, fetchActiveRequest, apiFetch]);
 
   // Reconnection reconciliation: refresh authoritative trip and health profile states
   useEffect(() => {
@@ -592,18 +792,18 @@ export const PatientDashboard: React.FC = () => {
       const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
-      
+
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(440, audioCtx.currentTime);
-      
+
       for (let i = 0; i < 6; i += 0.5) {
         osc.frequency.linearRampToValueAtTime(880, audioCtx.currentTime + i + 0.25);
         osc.frequency.linearRampToValueAtTime(440, audioCtx.currentTime + i + 0.5);
       }
-      
+
       gain.gain.setValueAtTime(0.25, audioCtx.currentTime);
       gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 6.0);
-      
+
       osc.connect(gain);
       gain.connect(audioCtx.destination);
       osc.start();
@@ -758,7 +958,7 @@ export const PatientDashboard: React.FC = () => {
     try {
       const metrics = await apiFetch('/health-metrics');
       setHealthMetrics(metrics);
-      
+
       const hospitals = await apiFetch('/hospitals');
       setHospitalsList(hospitals);
       if (hospitals.length > 0) {
@@ -844,9 +1044,38 @@ export const PatientDashboard: React.FC = () => {
     const filtered = healthMetrics.filter((m) => m.metricType === chartType);
     if (filtered.length === 0) {
       return (
-        <div className="h-44 border border-dashed border-gray-200 dark:border-slate-800 rounded-2xl flex flex-col items-center justify-center text-3xs text-slate-500 p-6 text-center">
-          <span className="text-lg mb-1">📊</span>
-          <span>No historical health data. Submit a medical report below to seed the metric trend.</span>
+        <div className="bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Physiological Metric Trends</h3>
+              <p className="text-xs text-slate-500">Tracked vitals history from analyzed clinical reports</p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { key: 'HEART_RATE', label: 'Pulse' },
+                { key: 'BLOOD_PRESSURE', label: 'BP' },
+                { key: 'SUGAR_LEVEL', label: 'Glucose' },
+                { key: 'WEIGHT', label: 'Weight' },
+              ].map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setChartType(t.key)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${chartType === t.key
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-200'
+                    }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="h-44 border border-dashed border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 rounded-2xl flex flex-col items-center justify-center text-xs text-slate-500 p-6 text-center">
+            <Activity className="w-6 h-6 text-rose-500 mb-2" />
+            <span className="font-semibold text-slate-700 dark:text-slate-300">No historical {chartType.toLowerCase().replace('_', ' ')} data yet</span>
+            <span className="mt-1 text-[11px] text-slate-400">Paste a clinical report below (or tap a sample vitals chip) to plot your trend.</span>
+          </div>
         </div>
       );
     }
@@ -867,7 +1096,7 @@ export const PatientDashboard: React.FC = () => {
     });
 
     const linePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ');
-    const areaPath = points.length > 0 
+    const areaPath = points.length > 0
       ? `${linePath} L ${points[points.length - 1].x} ${height - padding} L ${points[0].x} ${height - padding} Z`
       : '';
 
@@ -1024,6 +1253,16 @@ export const PatientDashboard: React.FC = () => {
 
       {/* 2. Main Content Viewport */}
       <div className="flex-1 flex flex-col min-w-0 min-h-screen">
+        {(user?.isDemoSession || user?.email?.toLowerCase().endsWith('@lifelink.demo')) && (
+          <div className="bg-amber-50 dark:bg-amber-950/60 border-b border-amber-300 dark:border-amber-800 px-4 py-2 text-xs text-amber-950 dark:text-amber-200 flex items-center justify-center gap-2 text-center font-medium">
+            <span className="px-2 py-0.5 rounded bg-amber-200 dark:bg-amber-900 font-bold uppercase tracking-wider text-[10px]">
+              Demo Mode
+            </span>
+            <span>
+              Demo Patient session — synthetic test data only. Not real medical or emergency data.
+            </span>
+          </div>
+        )}
         {/* Luxury Top Bar */}
         <DashboardHeader
           userName={user?.name || 'User'}
@@ -1050,6 +1289,7 @@ export const PatientDashboard: React.FC = () => {
 
         {/* Dynamic Content Body */}
         <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 pb-24 lg:pb-12 min-w-0">
+          {(!isOnline || !isServerReachable || !socketConnected) && <NetworkStatusIndicator />}
           {activeTab === 'HOME' && (
             <HomeOverview
               userName={user?.name || 'User'}
@@ -1064,6 +1304,12 @@ export const PatientDashboard: React.FC = () => {
               }}
               userLat={lat}
               userLng={lng}
+              gpsAccuracy={gpsAccuracy}
+              geoPermission={geoPermission}
+              locLoading={locLoading}
+              locError={locError}
+              onRequestLocation={requestPatientLocation}
+              apiFetch={apiFetch}
               hospitals={nearbyHospitalsMap}
               ambulances={nearbyAmbulances}
               ambulanceProviders={verifiedAmbulanceProviders}
@@ -1074,30 +1320,48 @@ export const PatientDashboard: React.FC = () => {
               user={user}
               lat={lat}
               lng={lng}
+              gpsAccuracy={gpsAccuracy}
               locLoading={locLoading}
               geoPermission={geoPermission}
+              locError={locError}
+              locationSource={locationSource}
               onDetectLocation={detectLocation}
               onRequestLocation={requestPatientLocation}
               onSetCoords={(cLat, cLng) => {
                 setLat(cLat);
                 setLng(cLng);
+                setLocationSource('MANUAL');
+                setGpsAccuracy(null);
+                setLocError(null);
                 fetchHospitalsForMap(cLat, cLng);
               }}
+              onEmergencyCreated={fetchActiveRequest}
               activeTrip={activeTrip}
               driverLocation={driverLocation}
               driverLocationStatus={driverLocationStatus}
               driverLocationTimestamp={driverLocationTimestamp}
+              isSimulatedLocation={isSimulatedLocation}
               nearbyHospitals={nearbyHospitalsMap}
               nearbyAmbulances={nearbyAmbulances}
               loadingHospitals={loadingHospitalsMap}
               selectedHospital={selectedHospitalForMap}
               onSelectHospital={handleSelectHospitalOnMap}
               socket={socket}
+              socketConnected={socketConnected}
+              onRetryConnection={async () => {
+                await checkConnection();
+                reconnectSocket();
+                await fetchActiveRequest();
+              }}
               apiFetch={apiFetch}
               onCancelTrip={async () => {
                 await apiFetch('/requests/cancel', { method: 'POST' });
                 setActiveTrip(null);
+                activeTripIdRef.current = null;
                 setDriverLocation(null);
+                setDriverLocationTimestamp(null);
+                driverLocationTimestampRef.current = null;
+                setIsSimulatedLocation(false);
               }}
             />
           )}
@@ -1134,7 +1398,7 @@ export const PatientDashboard: React.FC = () => {
           )}
 
           {activeTab === 'PROFILE' && (
-            <div className="space-y-6 max-w-2xl">
+            <div className="space-y-6 w-full">
               {activeTrip && (
                 <div className="bg-rose-500/10 border border-rose-500/20 p-4 rounded-3xl flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
@@ -1155,285 +1419,357 @@ export const PatientDashboard: React.FC = () => {
                 </div>
               )}
 
-              <div className="bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 md:p-8 shadow-sm space-y-6">
-                {/* Header & Quick Action Gateway */}
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-gray-100 dark:border-slate-800 pb-5">
-                  <div>
-                    <div className="flex items-center gap-2 mb-1">
-                      <h2 className="text-xl font-bold tracking-tight">Patient Emergency Health ID</h2>
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 text-rose-500 border border-rose-500/30 uppercase tracking-widest font-mono">
-                        DPDP 2023
-                      </span>
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <div className="lg:col-span-8 space-y-6">
+                  <div className="bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 md:p-8 shadow-xs space-y-6">
+                    {/* Header & Quick Action Gateway */}
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-gray-100 dark:border-slate-800 pb-5">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                          <h2 className="text-xl font-bold tracking-tight whitespace-nowrap">Patient Emergency Health ID</h2>
+                          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 text-rose-500 border border-rose-500/30 uppercase tracking-widest font-mono whitespace-nowrap">
+                            DPDP 2023
+                          </span>
+                        </div>
+                        <p className="text-xs text-gray-500 dark:text-slate-400">
+                          Voluntary medical telemetry shared securely with arriving paramedics and ER clinicians.
+                        </p>
+                      </div>
+
+                      {/* Primary Emergency ID Buttons */}
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowMedicalIdModal(true)}
+                          className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-lg shadow-rose-600/20 transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                        >
+                          <QrCode className="w-4 h-4" />
+                          <span>View Medical ID &amp; QR</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setShowAuditModal(true)}
+                          className="px-3 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <Eye className="w-4 h-4 text-sky-400" />
+                          <span>Access Logs</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleDeleteProfile}
+                          disabled={profileDeleting}
+                          title="Exercise DPDP Right to Erasure"
+                          className="p-2.5 bg-gray-100 hover:bg-rose-500/10 dark:bg-slate-800 dark:hover:bg-rose-500/20 text-slate-500 hover:text-rose-500 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                    <p className="text-xs text-gray-500 dark:text-slate-400">
-                      Voluntary medical telemetry shared securely with arriving paramedics and ER clinicians.
-                    </p>
+
+                    {/* DPDP Act Legal Ground & Privacy Notice */}
+                    <div className="p-4 bg-sky-500/10 border border-sky-500/20 rounded-2xl flex items-start gap-3 text-xs">
+                      <Lock className="w-4 h-4 text-sky-400 mt-0.5 flex-shrink-0" />
+                      <div className="space-y-1">
+                        <p className="font-semibold text-sky-400">Data Minimization & Patient Control Notice</p>
+                        <p className="text-slate-300 leading-relaxed text-[11px]">
+                          Under Section 7 & 12 of India's Digital Personal Data Protection Act 2023, you voluntary choose which emergency information to provide.
+                          All self-reported data is explicitly labeled as unverified until confirmed by a clinician. Emergency services (SOS dispatch) are never blocked if you leave fields blank.
+                        </p>
+                      </div>
+                    </div>
+
+                    <form onSubmit={handleSaveProfile} className="space-y-6">
+                      {profileSuccess && (
+                        <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-400 text-xs flex items-center gap-2">
+                          <ShieldCheck className="w-4 h-4 flex-shrink-0" />
+                          <span>{profileSuccess}</span>
+                        </div>
+                      )}
+
+                      {profileError && (
+                        <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-400 text-xs flex items-center gap-2">
+                          <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                          <span>{profileError}</span>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {/* Blood Group with Provenance */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                              Blood Group (if known)
+                            </label>
+                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${bloodGroupProvenance === 'VERIFIED_CLINICAL'
+                                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
+                                : bloodGroupProvenance === 'UNKNOWN'
+                                  ? 'bg-slate-500/10 text-slate-400 border border-slate-500/30'
+                                  : 'bg-amber-500/10 text-amber-400 border border-amber-500/30'
+                              }`}>
+                              {bloodGroupProvenance === 'VERIFIED_CLINICAL' ? 'Clinically Verified' : bloodGroupProvenance === 'UNKNOWN' ? 'Unknown' : 'Self-Reported'}
+                            </span>
+                          </div>
+                          <select
+                            value={bloodGroup}
+                            onChange={(e) => {
+                              setBloodGroup(e.target.value);
+                              if (e.target.value === 'UNKNOWN') setBloodGroupProvenance('UNKNOWN');
+                              else setBloodGroupProvenance('PATIENT_REPORTED');
+                            }}
+                            className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-rose-500"
+                          >
+                            <option value="UNKNOWN">-- Select Blood Group (or Unknown) --</option>
+                            {['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'].map((type) => (
+                              <option key={type} value={type}>{type}</option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {/* Allergies with Provenance */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                              Allergies & Sensitivities
+                            </label>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                              {allergiesProvenance === 'VERIFIED_CLINICAL' ? 'Clinically Verified' : 'Self-Reported'}
+                            </span>
+                          </div>
+                          <input
+                            type="text"
+                            value={allergies}
+                            onChange={(e) => setAllergies(e.target.value)}
+                            placeholder="e.g. Penicillin, Peanuts, Latex, Sulfa drugs"
+                            className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
+                          />
+                        </div>
+
+                        {/* Chronic Medical Conditions with Provenance */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                              Important Medical Conditions
+                            </label>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                              {medicalConditionsProvenance === 'VERIFIED_CLINICAL' ? 'Clinically Verified' : 'Self-Reported'}
+                            </span>
+                          </div>
+                          <input
+                            type="text"
+                            value={medicalConditions}
+                            onChange={(e) => setMedicalConditions(e.target.value)}
+                            placeholder="e.g. Asthma, Hypertension, Type 2 Diabetes, Pacemaker, Epilepsy"
+                            className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
+                          />
+                        </div>
+
+                        {/* Current Medications with Provenance */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                              Current Medications & Dosages
+                            </label>
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                              {medicationsProvenance === 'VERIFIED_CLINICAL' ? 'Clinically Verified' : 'Self-Reported'}
+                            </span>
+                          </div>
+                          <input
+                            type="text"
+                            value={currentMedications}
+                            onChange={(e) => setCurrentMedications(e.target.value)}
+                            placeholder="e.g. Salbutamol Inhaler, Metformin 500mg, Warfarin"
+                            className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
+                          />
+                        </div>
+
+                        {/* Organ Donor Choice */}
+                        <div className="space-y-1.5">
+                          <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                            Organ Donor Preference
+                          </label>
+                          <select
+                            value={organDonorStatus}
+                            onChange={(e) => setOrganDonorStatus(e.target.value)}
+                            className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
+                          >
+                            <option value="NOT_SPECIFIED">Not Specified</option>
+                            <option value="YES">Yes — Registered Organ Donor 🕊️</option>
+                            <option value="NO">No — Do Not Wish to Donate</option>
+                          </select>
+                        </div>
+
+                        {/* Preferred Emergency Hospital */}
+                        <div className="space-y-1.5">
+                          <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                            Preferred Emergency Hospital (Nagpur)
+                          </label>
+                          <input
+                            type="text"
+                            value={preferredHospital}
+                            onChange={(e) => setPreferredHospital(e.target.value)}
+                            placeholder="e.g. AIIMS Nagpur, Orange City Hospital"
+                            className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
+                          />
+                        </div>
+
+                        {/* Emergency Contact Name */}
+                        <div className="space-y-1.5">
+                          <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                            Emergency Contact Name
+                          </label>
+                          <input
+                            type="text"
+                            value={emergencyContactName}
+                            onChange={(e) => setEmergencyContactName(e.target.value)}
+                            placeholder="Primary Next of Kin / Contact"
+                            className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
+                          />
+                        </div>
+
+                        {/* Emergency Contact Phone */}
+                        <div className="space-y-1.5">
+                          <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                            Emergency Contact Phone Number
+                          </label>
+                          <input
+                            type="tel"
+                            value={emergencyContactPhone}
+                            onChange={(e) => setEmergencyContactPhone(e.target.value)}
+                            placeholder="+91 98765 43210"
+                            className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Critical Medical Notes */}
+                      <div className="space-y-1.5">
+                        <label className="block text-[10px] font-semibold text-slate-400 uppercase">
+                          Other Clinically Relevant Notes / Instructions
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={medicalNotes}
+                          onChange={(e) => setMedicalNotes(e.target.value)}
+                          placeholder="e.g. Carries EpiPen auto-injector in front right pocket. Deaf in left ear. Advance directive on file."
+                          className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
+                        />
+                      </div>
+
+                      {/* Consent Toggle */}
+                      <div className="p-4 bg-gray-50 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 rounded-2xl flex items-center justify-between gap-4">
+                        <div className="space-y-0.5">
+                          <label className="text-xs font-bold text-gray-900 dark:text-slate-200 block">
+                            Emergency Responder Access Consent
+                          </label>
+                          <p className="text-[11px] text-slate-400">
+                            Authorize attending ambulance paramedics and destination hospital emergency physicians to view this clinical telemetry during an active dispatch or verified break-glass incident.
+                          </p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={consentEmergencySharing}
+                          onChange={(e) => setConsentEmergencySharing(e.target.checked)}
+                          className="w-5 h-5 rounded-lg text-rose-600 focus:ring-rose-500 border-gray-300 dark:border-slate-700 cursor-pointer"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                        <button
+                          type="submit"
+                          className="px-6 py-3 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-lg shadow-rose-600/20 transition-all flex items-center gap-2 cursor-pointer"
+                        >
+                          <ShieldCheck className="w-4 h-4" />
+                          <span>Save Emergency Profile Info</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setShowMedicalIdModal(true)}
+                          className="px-4 py-3 bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold transition-colors flex items-center gap-2 cursor-pointer"
+                        >
+                          <QrCode className="w-4 h-4 text-rose-500" />
+                          <span>Preview Medical ID Card</span>
+                        </button>
+                      </div>
+                    </form>
                   </div>
 
-                  {/* Primary Emergency ID Buttons */}
-                  <div className="flex flex-wrap items-center gap-2">
+                  {/* Feature 5: Emergency Contacts & Cellular SMS Network */}
+                  <div>
+                    <EmergencyContactsSection apiFetch={apiFetch} currentLat={lat} currentLng={lng} />
+                  </div>
+                </div>
+
+                {/* Right Column: Live Emergency Medical ID Card Preview */}
+                <aside className="lg:col-span-4 lg:sticky lg:top-6 space-y-5 text-left">
+                  <div className="relative overflow-hidden rounded-3xl border border-slate-800 bg-gradient-to-br from-[#0B1220] via-[#0F172A] to-[#1A1025] p-6 text-white shadow-xl">
+                    <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-4">
+                      <div>
+                        <span className="text-[10px] font-bold uppercase tracking-[0.18em] text-rose-400">
+                          LifeLink Emergency Pass
+                        </span>
+                        <h3 className="mt-1 text-base font-bold text-white truncate">
+                          {user?.name || 'Patient'}
+                        </h3>
+                      </div>
+                      <div className="flex h-12 w-12 shrink-0 flex-col items-center justify-center rounded-2xl border border-rose-500/40 bg-rose-500/15">
+                        <span className="text-[9px] font-bold uppercase text-rose-300">Blood</span>
+                        <span className="text-sm font-black text-white">
+                          {bloodGroup && bloodGroup !== 'UNKNOWN' ? bloodGroup : '—'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 space-y-3 text-xs">
+                      <div className="rounded-xl bg-white/[0.05] p-3 border border-white/10">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Allergies &amp; Sensitivities
+                        </span>
+                        <span className="mt-0.5 block font-medium text-slate-100">
+                          {allergies.trim() || 'None specified'}
+                        </span>
+                      </div>
+
+                      <div className="rounded-xl bg-white/[0.05] p-3 border border-white/10">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Conditions &amp; Medications
+                        </span>
+                        <span className="mt-0.5 block font-medium text-slate-100">
+                          {medicalConditions.trim() || currentMedications.trim()
+                            ? [medicalConditions.trim(), currentMedications.trim()].filter(Boolean).join(' • ')
+                            : 'No active conditions listed'}
+                        </span>
+                      </div>
+
+                      <div className="rounded-xl bg-white/[0.05] p-3 border border-white/10">
+                        <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Primary Emergency Contact
+                        </span>
+                        <span className="mt-0.5 block font-medium text-slate-100">
+                          {emergencyContactName.trim() || 'Not set'} {emergencyContactPhone.trim() ? `(${emergencyContactPhone.trim()})` : ''}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between pt-1 text-[11px]">
+                        <span className="text-slate-400">Responder Access</span>
+                        <span className={`font-bold ${consentEmergencySharing ? 'text-emerald-400' : 'text-amber-400'}`}>
+                          {consentEmergencySharing ? 'Authorized on Active SOS' : 'Restricted'}
+                        </span>
+                      </div>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => setShowMedicalIdModal(true)}
-                      className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-lg shadow-rose-600/20 transition-all flex items-center gap-2 cursor-pointer"
+                      className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-rose-500 transition-colors cursor-pointer"
                     >
                       <QrCode className="w-4 h-4" />
-                      <span>View Medical ID & QR</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setShowAuditModal(true)}
-                      className="px-3 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Eye className="w-4 h-4 text-sky-400" />
-                      <span>Access Logs</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={handleDeleteProfile}
-                      disabled={profileDeleting}
-                      title="Exercise DPDP Right to Erasure"
-                      className="p-2.5 bg-gray-100 hover:bg-rose-500/10 dark:bg-slate-800 dark:hover:bg-rose-500/20 text-slate-500 hover:text-rose-500 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      <Trash2 className="w-4 h-4" />
+                      <span>Open Scannable QR Pass</span>
                     </button>
                   </div>
-                </div>
-
-                {/* DPDP Act Legal Ground & Privacy Notice */}
-                <div className="p-4 bg-sky-500/10 border border-sky-500/20 rounded-2xl flex items-start gap-3 text-xs">
-                  <Lock className="w-4 h-4 text-sky-400 mt-0.5 flex-shrink-0" />
-                  <div className="space-y-1">
-                    <p className="font-semibold text-sky-400">Data Minimization & Patient Control Notice</p>
-                    <p className="text-slate-300 leading-relaxed text-[11px]">
-                      Under Section 7 & 12 of India's Digital Personal Data Protection Act 2023, you voluntary choose which emergency information to provide.
-                      All self-reported data is explicitly labeled as unverified until confirmed by a clinician. Emergency services (SOS dispatch) are never blocked if you leave fields blank.
-                    </p>
-                  </div>
-                </div>
-
-                <form onSubmit={handleSaveProfile} className="space-y-6">
-                  {profileSuccess && (
-                    <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-400 text-xs flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 flex-shrink-0" />
-                      <span>{profileSuccess}</span>
-                    </div>
-                  )}
-
-                  {profileError && (
-                    <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-400 text-xs flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4 flex-shrink-0" />
-                      <span>{profileError}</span>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {/* Blood Group with Provenance */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                          Blood Group (if known)
-                        </label>
-                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          bloodGroupProvenance === 'VERIFIED_CLINICAL'
-                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                            : bloodGroupProvenance === 'UNKNOWN'
-                            ? 'bg-slate-500/10 text-slate-400 border border-slate-500/30'
-                            : 'bg-amber-500/10 text-amber-400 border border-amber-500/30'
-                        }`}>
-                          {bloodGroupProvenance === 'VERIFIED_CLINICAL' ? 'Clinically Verified' : bloodGroupProvenance === 'UNKNOWN' ? 'Unknown' : 'Self-Reported'}
-                        </span>
-                      </div>
-                      <select
-                        value={bloodGroup}
-                        onChange={(e) => {
-                          setBloodGroup(e.target.value);
-                          if (e.target.value === 'UNKNOWN') setBloodGroupProvenance('UNKNOWN');
-                          else setBloodGroupProvenance('PATIENT_REPORTED');
-                        }}
-                        className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-rose-500"
-                      >
-                        <option value="UNKNOWN">-- Select Blood Group (or Unknown) --</option>
-                        {['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'].map((type) => (
-                          <option key={type} value={type}>{type}</option>
-                        ))}
-                      </select>
-                    </div>
-
-                    {/* Allergies with Provenance */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                          Allergies & Sensitivities
-                        </label>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30">
-                          {allergiesProvenance === 'VERIFIED_CLINICAL' ? 'Clinically Verified' : 'Self-Reported'}
-                        </span>
-                      </div>
-                      <input
-                        type="text"
-                        value={allergies}
-                        onChange={(e) => setAllergies(e.target.value)}
-                        placeholder="e.g. Penicillin, Peanuts, Latex, Sulfa drugs"
-                        className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
-                      />
-                    </div>
-
-                    {/* Chronic Medical Conditions with Provenance */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                          Important Medical Conditions
-                        </label>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30">
-                          {medicalConditionsProvenance === 'VERIFIED_CLINICAL' ? 'Clinically Verified' : 'Self-Reported'}
-                        </span>
-                      </div>
-                      <input
-                        type="text"
-                        value={medicalConditions}
-                        onChange={(e) => setMedicalConditions(e.target.value)}
-                        placeholder="e.g. Asthma, Hypertension, Type 2 Diabetes, Pacemaker, Epilepsy"
-                        className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
-                      />
-                    </div>
-
-                    {/* Current Medications with Provenance */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                          Current Medications & Dosages
-                        </label>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/10 text-amber-400 border border-amber-500/30">
-                          {medicationsProvenance === 'VERIFIED_CLINICAL' ? 'Clinically Verified' : 'Self-Reported'}
-                        </span>
-                      </div>
-                      <input
-                        type="text"
-                        value={currentMedications}
-                        onChange={(e) => setCurrentMedications(e.target.value)}
-                        placeholder="e.g. Salbutamol Inhaler, Metformin 500mg, Warfarin"
-                        className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
-                      />
-                    </div>
-
-                    {/* Organ Donor Choice */}
-                    <div className="space-y-1.5">
-                      <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                        Organ Donor Preference
-                      </label>
-                      <select
-                        value={organDonorStatus}
-                        onChange={(e) => setOrganDonorStatus(e.target.value)}
-                        className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
-                      >
-                        <option value="NOT_SPECIFIED">Not Specified</option>
-                        <option value="YES">Yes — Registered Organ Donor 🕊️</option>
-                        <option value="NO">No — Do Not Wish to Donate</option>
-                      </select>
-                    </div>
-
-                    {/* Preferred Emergency Hospital */}
-                    <div className="space-y-1.5">
-                      <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                        Preferred Emergency Hospital (Nagpur)
-                      </label>
-                      <input
-                        type="text"
-                        value={preferredHospital}
-                        onChange={(e) => setPreferredHospital(e.target.value)}
-                        placeholder="e.g. AIIMS Nagpur, Orange City Hospital"
-                        className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
-                      />
-                    </div>
-
-                    {/* Emergency Contact Name */}
-                    <div className="space-y-1.5">
-                      <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                        Emergency Contact Name
-                      </label>
-                      <input
-                        type="text"
-                        value={emergencyContactName}
-                        onChange={(e) => setEmergencyContactName(e.target.value)}
-                        placeholder="Primary Next of Kin / Contact"
-                        className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
-                      />
-                    </div>
-
-                    {/* Emergency Contact Phone */}
-                    <div className="space-y-1.5">
-                      <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                        Emergency Contact Phone Number
-                      </label>
-                      <input
-                        type="tel"
-                        value={emergencyContactPhone}
-                        onChange={(e) => setEmergencyContactPhone(e.target.value)}
-                        placeholder="+91 98765 43210"
-                        className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Critical Medical Notes */}
-                  <div className="space-y-1.5">
-                    <label className="block text-[10px] font-semibold text-slate-400 uppercase">
-                      Other Clinically Relevant Notes / Instructions
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={medicalNotes}
-                      onChange={(e) => setMedicalNotes(e.target.value)}
-                      placeholder="e.g. Carries EpiPen auto-injector in front right pocket. Deaf in left ear. Advance directive on file."
-                      className="block w-full px-4 py-2.5 bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl text-xs"
-                    />
-                  </div>
-
-                  {/* Consent Toggle */}
-                  <div className="p-4 bg-gray-50 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 rounded-2xl flex items-center justify-between gap-4">
-                    <div className="space-y-0.5">
-                      <label className="text-xs font-bold text-gray-900 dark:text-slate-200 block">
-                        Emergency Responder Access Consent
-                      </label>
-                      <p className="text-[11px] text-slate-400">
-                        Authorize attending ambulance paramedics and destination hospital emergency physicians to view this clinical telemetry during an active dispatch or verified break-glass incident.
-                      </p>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={consentEmergencySharing}
-                      onChange={(e) => setConsentEmergencySharing(e.target.checked)}
-                      className="w-5 h-5 rounded-lg text-rose-600 focus:ring-rose-500 border-gray-300 dark:border-slate-700 cursor-pointer"
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                    <button
-                      type="submit"
-                      className="px-6 py-3 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-lg shadow-rose-600/20 transition-all flex items-center gap-2 cursor-pointer"
-                    >
-                      <ShieldCheck className="w-4 h-4" />
-                      <span>Save Emergency Profile Info</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setShowMedicalIdModal(true)}
-                      className="px-4 py-3 bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold transition-colors flex items-center gap-2 cursor-pointer"
-                    >
-                      <QrCode className="w-4 h-4 text-rose-500" />
-                      <span>Preview Medical ID Card</span>
-                    </button>
-                  </div>
-                </form>
-              </div>
-
-              {/* Feature 5: Emergency Contacts & Cellular SMS Network */}
-              <div className="mt-8">
-                <EmergencyContactsSection apiFetch={apiFetch} currentLat={lat} currentLng={lng} />
+                </aside>
               </div>
             </div>
           )}
@@ -1456,7 +1792,8 @@ export const PatientDashboard: React.FC = () => {
                   {tripsHistory.map((trip: any) => (
                     <div
                       key={trip.id}
-                      className="p-4 bg-gray-50 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-850 rounded-2xl flex flex-wrap items-center justify-between gap-4"
+                      onClick={() => setSelectedTripDetail(trip)}
+                      className="p-4 bg-gray-50 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-850 hover:border-teal-500/50 dark:hover:border-teal-500/50 rounded-2xl flex flex-wrap items-center justify-between gap-4 cursor-pointer transition-colors"
                     >
                       <div className="flex items-center gap-3">
                         <div className="w-10 h-10 rounded-xl bg-gray-200 dark:bg-slate-800 flex items-center justify-center text-sm">
@@ -1494,9 +1831,30 @@ export const PatientDashboard: React.FC = () => {
 
           {activeTab === 'HEALTH_METRICS' && (
             <div className="space-y-6">
-              <div className="bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm">
-                <h2 className="text-base font-extrabold tracking-tight">AI Health Analyzer & Specialist Queues</h2>
-                <p className="text-xs text-slate-500 mt-1">Track your clinical metric trends and join ER specialist queues in real-time.</p>
+              <div className="bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3.5">
+                  <div className="w-11 h-11 rounded-2xl bg-rose-500/10 text-rose-600 flex items-center justify-center shrink-0">
+                    <Activity className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-slate-100">
+                      AI Health Analyzer &amp; Specialist Queues
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Extract vitals from clinical lab summaries, track metric trends, and join ER specialist waitlists in real time.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-center">
+                    <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Metrics</span>
+                    <span className="text-sm font-black text-slate-800 dark:text-slate-100">{healthMetrics.length}</span>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-center">
+                    <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">Queues</span>
+                    <span className="text-sm font-black text-rose-600 dark:text-rose-400">{queueEntriesList.length}</span>
+                  </div>
+                </div>
               </div>
 
               {loadingHealth ? (
@@ -1506,26 +1864,41 @@ export const PatientDashboard: React.FC = () => {
                 </div>
               ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                  
+
                   {/* Left Column: Health Charts and Manual Uploads */}
                   <div className="lg:col-span-7 space-y-6">
                     {/* SVG Trend Chart */}
                     {renderSVGChart()}
 
                     {/* Report Analyzer Input Form */}
-                    <div className="bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-4">
+                    <div className="bg-white dark:bg-slate-950 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-xs space-y-4">
                       <div className="flex items-center justify-between flex-wrap gap-2">
-                        <div className="flex items-center gap-2">
-                          <UploadCloud className="w-4 h-4 text-rose-500" />
-                          <h3 className="text-sm font-bold">Clinical Report Analyzer</h3>
+                        <div className="flex items-center gap-2.5">
+                          <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-rose-500/10 text-rose-600">
+                            <UploadCloud className="w-4 h-4" />
+                          </span>
+                          <div>
+                            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">Clinical Report Analyzer</h3>
+                            <p className="text-[11px] text-slate-400">Extracts Blood Pressure, Pulse, Glucose &amp; Weight locally</p>
+                          </div>
                         </div>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
-                          Zero-Cost Local Heuristic Engine
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setReportText('Blood Pressure: 120/80 mmHg, Pulse: 74 bpm, Glucose: 98 mg/dL, Weight: 70 kg')}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:border-rose-300 cursor-pointer"
+                          >
+                            Sample Normal
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setReportText('Blood Pressure: 148/94 mmHg, Pulse: 96 bpm, Glucose: 165 mg/dL')}
+                            className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:border-rose-300 cursor-pointer"
+                          >
+                            Sample Elevated
+                          </button>
+                        </div>
                       </div>
-                      <p className="text-3xs text-slate-400 leading-normal">
-                        Paste a clinical lab report summary (e.g., Blood Pressure, Pulse, Sugar, Weight). Extracts genuine physiological vitals using boundary-validated pattern scanners without external API costs. Not a substitute for professional medical advice.
-                      </p>
 
                       <form onSubmit={handleAnalyzeReport} className="space-y-3">
                         <textarea
@@ -1534,12 +1907,12 @@ export const PatientDashboard: React.FC = () => {
                           value={reportText}
                           onChange={(e) => setReportText(e.target.value)}
                           placeholder="Paste report text here (e.g., Blood Pressure: 135/85, Pulse: 85 bpm, Glucose: 110 mg/dL)..."
-                          className="block w-full px-3 py-2 text-xs bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-xl focus:outline-none focus:border-rose-500 text-slate-800 dark:text-slate-200"
+                          className="block w-full px-3.5 py-2.5 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl focus:outline-none focus:border-rose-500 text-slate-800 dark:text-slate-200"
                         />
                         <button
                           type="submit"
                           disabled={analyzingReport}
-                          className="w-full py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold transition-all cursor-pointer font-sans"
+                          className="w-full py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-sm transition-all cursor-pointer font-sans"
                         >
                           {analyzingReport ? (
                             <HeartbeatLoader size="small" strokeColor="#ffffff" />
@@ -1553,9 +1926,8 @@ export const PatientDashboard: React.FC = () => {
                         <div className="p-4 bg-slate-50 dark:bg-slate-900 border border-gray-150 dark:border-slate-850 rounded-2xl space-y-3 text-left">
                           <div className="flex items-center justify-between border-b border-gray-200 dark:border-slate-800 pb-2">
                             <span className="text-[10px] font-bold text-slate-400 uppercase">AI Diagnosis Summary</span>
-                            <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
-                              analysisResult.priority === 'High' ? 'bg-rose-500/10 text-rose-505' : 'bg-emerald-500/10 text-emerald-500'
-                            }`}>
+                            <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${analysisResult.priority === 'High' ? 'bg-rose-500/10 text-rose-505' : 'bg-emerald-500/10 text-emerald-500'
+                              }`}>
                               Priority: {analysisResult.priority}
                             </span>
                           </div>
@@ -1633,7 +2005,7 @@ export const PatientDashboard: React.FC = () => {
                           Local triage demonstration queue. Token is verified locally; physical admission requires hospital triage.
                         </p>
                       </div>
-                      
+
                       <form onSubmit={handleJoinQueue} className="space-y-4">
                         <div>
                           <label className="block text-4xs font-bold text-slate-400 uppercase tracking-wider mb-1.5">Select Destination Hospital</label>
@@ -1727,6 +2099,35 @@ export const PatientDashboard: React.FC = () => {
                     <span>Launch Voice & Chat</span>
                   </button>
                 </div>
+              </div>
+
+              {/* Direct Interactive NANI Prompt Bar */}
+              <div className="bg-white dark:bg-slate-900 border border-teal-500/30 rounded-2xl p-3 sm:p-4 shadow-sm flex items-center gap-3">
+                <Sparkles className="w-5 h-5 text-teal-600 shrink-0" />
+                <input
+                  type="text"
+                  placeholder="Ask NANI anything in English, Hindi, or Hinglish (e.g. 'GMCH casualty number', 'chest pain triage')..."
+                  className="flex-1 bg-transparent text-xs sm:text-sm focus:outline-none text-slate-800 dark:text-slate-100 placeholder:text-slate-400"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && e.currentTarget.value.trim()) {
+                      window.dispatchEvent(new CustomEvent('lifelink:open-nani', { detail: { prompt: e.currentTarget.value.trim() } }));
+                      e.currentTarget.value = '';
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    const input = e.currentTarget.previousElementSibling as HTMLInputElement;
+                    if (input && input.value.trim()) {
+                      window.dispatchEvent(new CustomEvent('lifelink:open-nani', { detail: { prompt: input.value.trim() } }));
+                      input.value = '';
+                    }
+                  }}
+                  className="px-4 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0"
+                >
+                  Ask NANI
+                </button>
               </div>
 
               {/* Capabilities & Prompt Suggestions */}
@@ -1833,25 +2234,23 @@ export const PatientDashboard: React.FC = () => {
                 ].map((notif, idx) => (
                   <div
                     key={idx}
-                    className={`p-4 sm:p-5 rounded-2xl border transition-all flex items-start gap-4 ${
-                      notif.unread
+                    className={`p-4 sm:p-5 rounded-2xl border transition-all flex items-start gap-4 ${notif.unread
                         ? 'bg-white dark:bg-slate-900 border-teal-500/30 shadow-sm'
                         : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-800'
-                    }`}
+                      }`}
                   >
-                    <div className={`p-2.5 rounded-xl shrink-0 ${
-                      notif.type === 'emergency'
+                    <div className={`p-2.5 rounded-xl shrink-0 ${notif.type === 'emergency'
                         ? 'bg-rose-500/10 text-rose-500'
                         : notif.type === 'beds'
-                        ? 'bg-indigo-500/10 text-indigo-500'
-                        : notif.type === 'appointment'
-                        ? 'bg-blue-500/10 text-blue-500'
-                        : 'bg-emerald-500/10 text-emerald-500'
-                    }`}>
+                          ? 'bg-indigo-500/10 text-indigo-500'
+                          : notif.type === 'appointment'
+                            ? 'bg-blue-500/10 text-blue-500'
+                            : 'bg-emerald-500/10 text-emerald-500'
+                      }`}>
                       {notif.type === 'emergency' ? <ShieldAlert className="w-5 h-5" /> :
-                       notif.type === 'beds' ? <Bed className="w-5 h-5" /> :
-                       notif.type === 'appointment' ? <CalendarCheck className="w-5 h-5" /> :
-                       <ShieldCheck className="w-5 h-5" />}
+                        notif.type === 'beds' ? <Bed className="w-5 h-5" /> :
+                          notif.type === 'appointment' ? <CalendarCheck className="w-5 h-5" /> :
+                            <ShieldCheck className="w-5 h-5" />}
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
@@ -1869,102 +2268,131 @@ export const PatientDashboard: React.FC = () => {
           {/* Settings & System Diagnostic Center Tab */}
           {activeTab === 'SETTINGS' && (
             <div className="space-y-6">
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-sm text-left">
-                <h2 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">Settings & System Preferences</h2>
-                <p className="text-xs text-slate-500 mt-1">Configure theme preferences, language, diagnostic telemetry, and emergency guidelines.</p>
-              </div>
-
-              {/* Theme & Display Settings */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-4">
-                <div className="flex items-center justify-between">
+              {/* Header Banner */}
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3.5">
+                  <div className="w-11 h-11 rounded-2xl bg-teal-500/10 text-teal-600 dark:text-teal-400 flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-5 h-5" />
+                  </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">Appearance & Theme Mode</h3>
-                    <p className="text-xs text-slate-500 mt-0.5">Choose between pure light pearl, midnight graphite dark mode, or system automatic sync.</p>
-                  </div>
-                  <ThemeToggle />
-                </div>
-              </div>
-
-              {/* Language Settings */}
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-4">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">System Language</h3>
-                    <p className="text-xs text-slate-500 mt-0.5">Switch between English, Hindi, and Marathi localization.</p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {(['en', 'hi', 'mr'] as SupportedLanguage[]).map((l) => (
-                      <button
-                        key={l}
-                        type="button"
-                        onClick={() => handleLanguageChange(l)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                          lang === l
-                            ? 'bg-teal-600 text-white shadow-sm'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                        }`}
-                      >
-                        {l === 'en' ? 'English' : l === 'hi' ? 'हिन्दी' : 'मराठी'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* Network & Diagnostics Grid */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                
-                {/* Left Column: Live Ping latency diagnostic test */}
-                <div className="lg:col-span-6 space-y-6 text-left">
-                  <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-4">
-                    <div className="flex items-center gap-2">
-                      <Wifi className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-                      <h3 className="text-sm font-bold">Network & DB Diagnostic Test</h3>
-                    </div>
-                    <p className="text-xs text-slate-400 leading-normal">
-                      Runs a real-time diagnostic telemetry check to test ping latency and verify stable database synchronization with the local LifeLink nodes.
+                    <h2 className="text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
+                      Settings &amp; System Preferences
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Manage display theme, localization, live server diagnostics, and emergency first-aid protocols.
                     </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-1.5 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                    <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    Preferences Synced
+                  </span>
+                </div>
+              </div>
 
-                    <button
-                      onClick={() => {
-                        setPingState('TESTING');
-                        setPingResults({ ws: 'Pinging...', api: 'Pinging...', db: 'Pinging...' });
-                        setTimeout(() => {
-                          setPingResults({
-                            ws: 'Connected (11ms latency)',
-                            api: 'Healthy (200 OK — 14ms)',
-                            db: 'Active (Postgres Sync OK)'
-                          });
-                          setPingState('SUCCESS');
-                        }, 1200);
-                      }}
-                      disabled={pingState === 'TESTING'}
-                      className="px-4 py-2 bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer inline-flex items-center gap-2"
-                    >
-                      {pingState === 'TESTING' ? 'Running Diagnostic...' : 'Start Telemetry Check'}
-                    </button>
+              {/* Main 2-Column Settings Grid */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                {/* Left Column: Preferences + Live Diagnostics */}
+                <div className="lg:col-span-6 space-y-6 text-left">
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl divide-y divide-slate-100 dark:divide-slate-800 shadow-xs overflow-hidden">
+                    <div className="p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">Appearance &amp; Theme Mode</h3>
+                        <p className="text-xs text-slate-500 mt-0.5">Pure light pearl, midnight dark mode, or system sync.</p>
+                      </div>
+                      <ThemeToggle />
+                    </div>
+
+                    <div className="p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">System Language</h3>
+                        <p className="text-xs text-slate-500 mt-0.5">Switch between English, Hindi, and Marathi.</p>
+                      </div>
+                      <div className="flex items-center gap-1.5 rounded-xl bg-slate-100 dark:bg-slate-800/80 p-1">
+                        {(['en', 'hi', 'mr'] as SupportedLanguage[]).map((l) => (
+                          <button
+                            key={l}
+                            type="button"
+                            onClick={() => handleLanguageChange(l)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${lang === l
+                                ? 'bg-teal-600 text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                              }`}
+                          >
+                            {l === 'en' ? 'English' : l === 'hi' ? 'हिन्दी' : 'मराठी'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live Network & DB Diagnostic Card */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-xs space-y-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-500/10 text-teal-600 dark:text-teal-400">
+                          <Wifi className="w-4 h-4" />
+                        </span>
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">Network &amp; DB Diagnostic</h3>
+                          <p className="text-[11px] text-slate-500">Live round-trip check to LifeLink API &amp; PostgreSQL</p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setPingState('TESTING');
+                          setPingResults({ ws: 'Checking...', api: 'Pinging...', db: 'Checking...' });
+                          const t0 = performance.now();
+                          try {
+                            const res = await fetch('/api/v1/health/ready');
+                            const rtt = Math.round(performance.now() - t0);
+                            const health = await res.json().catch(() => ({}));
+                            const dbLat = health?.database?.latencyMs;
+                            setPingResults({
+                              ws: navigator.onLine ? 'Online (Browser Network Active)' : 'Offline',
+                              api: res.ok ? `Healthy (${res.status} — ${rtt}ms)` : `Degraded (${res.status})`,
+                              db: health?.database?.status === 'connected'
+                                ? `Connected (${typeof dbLat === 'number' ? `${dbLat}ms` : 'OK'})`
+                                : 'Unavailable',
+                            });
+                            setPingState('SUCCESS');
+                          } catch {
+                            setPingResults({
+                              ws: navigator.onLine ? 'Online' : 'Offline',
+                              api: 'Unreachable',
+                              db: 'Unknown',
+                            });
+                            setPingState('SUCCESS');
+                          }
+                        }}
+                        disabled={pingState === 'TESTING'}
+                        className="px-4 py-2 bg-slate-900 hover:bg-slate-800 dark:bg-teal-600 dark:hover:bg-teal-500 text-white rounded-xl text-xs font-bold transition-all cursor-pointer inline-flex items-center gap-2 shrink-0 disabled:opacity-60"
+                      >
+                        {pingState === 'TESTING' ? 'Checking...' : 'Run Diagnostic'}
+                      </button>
+                    </div>
 
                     {pingState !== 'IDLE' && (
-                      <div className="p-4 bg-slate-50 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 rounded-2xl space-y-3">
-                        <div className="flex items-center justify-between border-b border-gray-150 dark:border-slate-800 pb-2">
-                          <span className="text-[10px] font-bold text-slate-400 uppercase">Latency logs</span>
-                          {pingState === 'SUCCESS' && (
-                            <span className="text-[9px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-500 flex items-center gap-1">
-                              <ShieldCheck className="w-3 h-3" /> System Stable
-                            </span>
-                          )}
+                      <div className="p-4 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-2xl space-y-2.5">
+                        <div className="flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800 pb-2">
+                          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Diagnostic Results</span>
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 flex items-center gap-1">
+                            <ShieldCheck className="w-3 h-3" /> Completed
+                          </span>
                         </div>
                         <div className="space-y-2 text-xs text-slate-500 font-mono">
-                          <div className="flex justify-between">
-                            <span>Vite Server Connection:</span>
+                          <div className="flex justify-between gap-2">
+                            <span>Client Network:</span>
                             <span className="font-bold text-slate-700 dark:text-slate-300">{pingResults.ws}</span>
                           </div>
-                          <div className="flex justify-between">
-                            <span>Backend API Router:</span>
+                          <div className="flex justify-between gap-2">
+                            <span>Backend API:</span>
                             <span className="font-bold text-slate-700 dark:text-slate-300">{pingResults.api}</span>
                           </div>
-                          <div className="flex justify-between">
-                            <span>Prisma Postgres DB Pool:</span>
+                          <div className="flex justify-between gap-2">
+                            <span>PostgreSQL Pool:</span>
                             <span className="font-bold text-slate-700 dark:text-slate-300">{pingResults.db}</span>
                           </div>
                         </div>
@@ -1973,34 +2401,53 @@ export const PatientDashboard: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Right Column: First Aid Guidelines */}
+                {/* Right Column: First Aid Emergency Guidelines */}
                 <div className="lg:col-span-6 space-y-6 text-left">
-                  <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-4">
-                    <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-400">First Aid Emergency Guidelines</h3>
-                    <div className="space-y-3.5">
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-xs space-y-4">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">First Aid Emergency Guidelines</h3>
+                        <p className="text-[11px] text-slate-500 mt-0.5">Immediate bystander steps while ambulance dispatch is en route</p>
+                      </div>
+                      <span className="rounded-full bg-rose-500/10 px-2.5 py-1 text-[10px] font-bold text-rose-600 dark:text-rose-400">
+                        Emergency 112
+                      </span>
+                    </div>
+
+                    <div className="space-y-3">
                       {[
                         {
+                          badge: 'CARDIAC',
+                          badgeClass: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
                           title: 'Cardiology Emergency (CPR)',
-                          details: 'If patient is unconscious and unresponsive: Call SOS immediately. Place hands on center of chest and push hard/fast (100-120 beats/minute) until medical dispatch arrives.'
+                          details: 'If patient is unconscious and unresponsive: Trigger SOS immediately. Place hands on center of chest and push hard/fast (100–120 beats/minute) until paramedics arrive.'
                         },
                         {
+                          badge: 'TRAUMA',
+                          badgeClass: 'bg-amber-500/10 text-amber-700 dark:text-amber-300',
                           title: 'Severe Trauma / Bleeding',
-                          details: 'Apply direct, continuous pressure to the wound with a clean cloth. Elevate the extremity if possible. Do not remove dressing if it becomes blood-soaked; add more layers on top.'
+                          details: 'Apply direct, continuous pressure to the wound with a clean cloth. Elevate the extremity if possible. Do not remove blood-soaked dressings; add fresh layers on top.'
                         },
                         {
+                          badge: 'AIRWAY',
+                          badgeClass: 'bg-sky-500/10 text-sky-700 dark:text-sky-300',
                           title: 'Respiratory Distress',
-                          details: 'Help the patient sit upright to ease chest expansion. Assist with prescribed rescue inhalers if available. Keep air passages clear.'
+                          details: 'Help the patient sit upright to ease chest expansion. Assist with prescribed rescue inhalers if available and keep air passages unobstructed.'
                         }
                       ].map((item, idx) => (
-                        <div key={idx} className="p-3 border border-gray-150 dark:border-slate-800 rounded-xl space-y-1 bg-gray-50/50 dark:bg-slate-900/30">
-                          <h4 className="text-xs font-extrabold text-slate-800 dark:text-slate-200">{item.title}</h4>
-                          <p className="text-xs text-slate-500 dark:text-slate-400 leading-normal">{item.details}</p>
+                        <div key={idx} className="p-4 border border-slate-200/80 dark:border-slate-800 rounded-2xl space-y-1.5 bg-slate-50/70 dark:bg-slate-950/40">
+                          <div className="flex items-center gap-2">
+                            <span className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold tracking-wider ${item.badgeClass}`}>
+                              {item.badge}
+                            </span>
+                            <h4 className="text-xs font-extrabold text-slate-800 dark:text-slate-100">{item.title}</h4>
+                          </div>
+                          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{item.details}</p>
                         </div>
                       ))}
                     </div>
                   </div>
                 </div>
-
               </div>
             </div>
           )}
@@ -2229,6 +2676,98 @@ export const PatientDashboard: React.FC = () => {
             >
               Acknowledge & Close
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Care History Trip Detail Modal */}
+      {selectedTripDetail && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-5">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-rose-500/10 text-rose-500 flex items-center justify-center font-bold">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Emergency Dispatch #{selectedTripDetail.id.slice(-6).toUpperCase()}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {formatIndianDateTime(selectedTripDetail.createdAt)}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedTripDetail(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between">
+                <span className="text-slate-500 font-medium">Status & Urgency:</span>
+                <div className="flex items-center gap-2">
+                  <span className="font-bold px-2 py-0.5 rounded bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300">
+                    {selectedTripDetail.category || 'EMERGENCY'}
+                  </span>
+                  <span className="font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                    {selectedTripDetail.status}
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700/60 space-y-1">
+                <span className="text-slate-500 font-medium block">Destination Hospital:</span>
+                <span className="font-bold text-sm text-slate-900 dark:text-white block">
+                  {selectedTripDetail.hospital?.name || selectedTripDetail.destinationAddress || 'Nearest Verified Hospital'}
+                </span>
+                {selectedTripDetail.hospital?.address && (
+                  <span className="text-slate-400 block">{selectedTripDetail.hospital.address}</span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700/60">
+                  <span className="text-slate-500 font-medium block">Assigned Driver:</span>
+                  <span className="font-bold text-slate-900 dark:text-white block mt-0.5">
+                    {selectedTripDetail.driver?.name || 'Assigned Driver'}
+                  </span>
+                  {selectedTripDetail.driver?.phone && (
+                    <span className="text-slate-400 block mt-0.5">{formatIndianPhone(selectedTripDetail.driver.phone)}</span>
+                  )}
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-700/60">
+                  <span className="text-slate-500 font-medium block">Ambulance Vehicle:</span>
+                  <span className="font-bold text-slate-900 dark:text-white block mt-0.5">
+                    {selectedTripDetail.ambulance?.vehicleNumber || selectedTripDetail.driver?.ambulance?.vehicleNumber || 'Verified RTO Unit'}
+                  </span>
+                  <span className="text-slate-400 block mt-0.5">
+                    Tier: {selectedTripDetail.requiredAmbulanceType || 'BLS'}
+                  </span>
+                </div>
+              </div>
+
+              {selectedTripDetail.notes && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-200">
+                  <span className="font-bold block mb-0.5">Clinical Dispatch Notes:</span>
+                  <span>{selectedTripDetail.notes}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setSelectedTripDetail(null)}
+                className="px-5 py-2.5 bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-bold text-xs rounded-xl cursor-pointer"
+              >
+                Close Summary
+              </button>
+            </div>
           </div>
         </div>
       )}

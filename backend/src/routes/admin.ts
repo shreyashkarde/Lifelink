@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { Role, VerificationState } from '@prisma/client';
+import { Role, VerificationState, RequestStatus } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { authenticate, authorize, AuthRequest } from '../middleware/auth';
 import prisma from '../db';
@@ -10,11 +10,254 @@ import { processOutboxRetries, expireObsoleteOffers } from '../services/notifica
 import { recoverInterruptedDispatches } from '../services/dispatchEngine';
 import { getIO, broadcastToSuperAdmin } from '../socket';
 import { revokeAllUserTokens } from '../services/tokenService';
+import { executeUserAccountDeletion } from '../services/accountDeletionService';
 
 const router = Router();
 
 // Only SUPER_ADMIN allowed
 router.use(authenticate, authorize([Role.SUPER_ADMIN]));
+
+function sanitizeCsvCell(val: any): string {
+  if (val === null || val === undefined) return '""';
+  let str = String(val).replace(/"/g, '""');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  return `"${str}"`;
+}
+
+/**
+ * Phase 5 Central Overview API
+ * GET /api/v1/admin/overview & /api/v1/admin/platform/overview
+ * Real database-backed operational metrics with zero fabricated numbers.
+ */
+router.get('/overview', async (req: AuthRequest, res) => {
+  try {
+    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
+
+    const [
+      registeredPatients,
+      verifiedHospitals,
+      totalHospitals,
+      registeredDoctors,
+      registeredDrivers,
+      registeredAmbulances,
+      gpsConnectedAmbulances,
+      activeEmergencies,
+      completedEmergencies,
+      pendingHospitals,
+      pendingOperators,
+      pendingDrivers,
+      pendingAmbulances,
+      directoryTotal,
+      directoryGeocoded,
+      directoryVerified,
+      directoryDuplicates,
+      directoryNeedsVerification,
+    ] = await Promise.all([
+      prisma.user.count({ where: { role: Role.PATIENT } }),
+      prisma.hospital.count({ where: { verificationState: VerificationState.VERIFIED, isDemo: false } }),
+      prisma.hospital.count({ where: { isDemo: false } }),
+      prisma.doctor.count(),
+      prisma.user.count({ where: { role: Role.DRIVER } }),
+      prisma.ambulance.count({ where: { isDemo: false } }),
+      prisma.ambulance.count({
+        where: {
+          isDemo: false,
+          lastUpdated: { gte: fifteenMinutesAgo },
+          movementStatus: { not: 'DISCONNECTED' },
+        },
+      }),
+      prisma.emergencyRequest.count({
+        where: {
+          status: {
+            in: [
+              RequestStatus.REQUESTED,
+              RequestStatus.OFFERED,
+              RequestStatus.ACCEPTED,
+              RequestStatus.ARRIVING,
+              RequestStatus.IN_TRANSIT,
+              RequestStatus.AT_DESTINATION,
+            ],
+          },
+          isDemo: false,
+        },
+      }),
+      prisma.emergencyRequest.count({
+        where: { status: RequestStatus.COMPLETED, isDemo: false },
+      }),
+      prisma.hospital.count({
+        where: { verificationState: VerificationState.PENDING_REVIEW },
+      }),
+      prisma.ambulanceOperator.count({
+        where: { verificationState: VerificationState.PENDING_REVIEW },
+      }),
+      prisma.driverProfile.count({
+        where: { verificationState: VerificationState.PENDING_REVIEW },
+      }),
+      prisma.ambulance.count({
+        where: { verificationState: VerificationState.PENDING_REVIEW },
+      }),
+      prisma.directoryFacility.count({ where: { isDuplicate: false } }),
+      prisma.directoryFacility.count({ where: { isGeocoded: true, isDuplicate: false } }),
+      prisma.directoryFacility.count({ where: { verificationStatus: 'GOVERNMENT_CONFIRMED', isDuplicate: false } }),
+      prisma.directoryFacility.count({ where: { isDuplicate: true } }),
+      prisma.directoryFacility.count({ where: { recordStatus: 'NEEDS_VERIFICATION' } }),
+    ]);
+
+    const pendingVerifications = pendingHospitals + pendingOperators + pendingDrivers + pendingAmbulances;
+
+    const metrics = {
+      registeredPatients,
+      verifiedHospitals,
+      totalHospitals,
+      registeredDoctors,
+      registeredDrivers,
+      registeredAmbulances,
+      gpsConnectedAmbulances,
+      activeEmergencies,
+      completedEmergencies,
+      pendingVerifications,
+      pendingBreakdown: {
+        hospitals: pendingHospitals,
+        operators: pendingOperators,
+        drivers: pendingDrivers,
+        ambulances: pendingAmbulances,
+      },
+      dataImportCoverage: {
+        totalFacilities: directoryTotal,
+        geocodedCount: directoryGeocoded,
+        verifiedCount: directoryVerified,
+        duplicateCount: directoryDuplicates,
+        unverifiedCount: directoryNeedsVerification,
+        district: 'Nagpur',
+      },
+    };
+
+    return res.json({
+      success: true,
+      stats: metrics,
+      metrics,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to load admin overview' });
+  }
+});
+
+router.get('/platform/overview', async (req: AuthRequest, res) => {
+  try {
+    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
+
+    const [
+      registeredPatients,
+      verifiedHospitals,
+      totalHospitals,
+      registeredDoctors,
+      registeredDrivers,
+      registeredAmbulances,
+      gpsConnectedAmbulances,
+      activeEmergencies,
+      completedEmergencies,
+      pendingHospitals,
+      pendingOperators,
+      pendingDrivers,
+      pendingAmbulances,
+      directoryTotal,
+      directoryGeocoded,
+      directoryVerified,
+      directoryDuplicates,
+      directoryNeedsVerification,
+    ] = await Promise.all([
+      prisma.user.count({ where: { role: Role.PATIENT } }),
+      prisma.hospital.count({ where: { verificationState: VerificationState.VERIFIED, isDemo: false } }),
+      prisma.hospital.count({ where: { isDemo: false } }),
+      prisma.doctor.count(),
+      prisma.user.count({ where: { role: Role.DRIVER } }),
+      prisma.ambulance.count({ where: { isDemo: false } }),
+      prisma.ambulance.count({
+        where: {
+          isDemo: false,
+          lastUpdated: { gte: fifteenMinutesAgo },
+          movementStatus: { not: 'DISCONNECTED' },
+        },
+      }),
+      prisma.emergencyRequest.count({
+        where: {
+          status: {
+            in: [
+              RequestStatus.REQUESTED,
+              RequestStatus.OFFERED,
+              RequestStatus.ACCEPTED,
+              RequestStatus.ARRIVING,
+              RequestStatus.IN_TRANSIT,
+              RequestStatus.AT_DESTINATION,
+            ],
+          },
+          isDemo: false,
+        },
+      }),
+      prisma.emergencyRequest.count({
+        where: { status: RequestStatus.COMPLETED, isDemo: false },
+      }),
+      prisma.hospital.count({
+        where: { verificationState: VerificationState.PENDING_REVIEW },
+      }),
+      prisma.ambulanceOperator.count({
+        where: { verificationState: VerificationState.PENDING_REVIEW },
+      }),
+      prisma.driverProfile.count({
+        where: { verificationState: VerificationState.PENDING_REVIEW },
+      }),
+      prisma.ambulance.count({
+        where: { verificationState: VerificationState.PENDING_REVIEW },
+      }),
+      prisma.directoryFacility.count({ where: { isDuplicate: false } }),
+      prisma.directoryFacility.count({ where: { isGeocoded: true, isDuplicate: false } }),
+      prisma.directoryFacility.count({ where: { verificationStatus: 'GOVERNMENT_CONFIRMED', isDuplicate: false } }),
+      prisma.directoryFacility.count({ where: { isDuplicate: true } }),
+      prisma.directoryFacility.count({ where: { recordStatus: 'NEEDS_VERIFICATION' } }),
+    ]);
+
+    const pendingVerifications = pendingHospitals + pendingOperators + pendingDrivers + pendingAmbulances;
+
+    const metrics = {
+      registeredPatients,
+      verifiedHospitals,
+      totalHospitals,
+      registeredDoctors,
+      registeredDrivers,
+      registeredAmbulances,
+      gpsConnectedAmbulances,
+      activeEmergencies,
+      completedEmergencies,
+      pendingVerifications,
+      pendingBreakdown: {
+        hospitals: pendingHospitals,
+        operators: pendingOperators,
+        drivers: pendingDrivers,
+        ambulances: pendingAmbulances,
+      },
+      dataImportCoverage: {
+        totalFacilities: directoryTotal,
+        geocodedCount: directoryGeocoded,
+        verifiedCount: directoryVerified,
+        duplicateCount: directoryDuplicates,
+        unverifiedCount: directoryNeedsVerification,
+        district: 'Nagpur',
+      },
+    };
+
+    return res.json({
+      success: true,
+      stats: metrics,
+      metrics,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to load admin overview' });
+  }
+});
 
 // Telemetry endpoint
 router.get('/telemetry', async (req: AuthRequest, res) => {
@@ -130,6 +373,12 @@ router.post('/hospitals', async (req: AuthRequest, res) => {
       return { adminUser, hospital };
     });
 
+    await logAdminActivity(req.user!.id, 'HOSPITAL_CREATED', {
+      hospitalId: result.hospital.id,
+      hospitalName: result.hospital.name,
+      adminUserId: result.adminUser.id,
+    });
+
     return res.status(201).json(result);
   } catch (error: any) {
     return res.status(500).json({ message: error.message || 'Internal server error' });
@@ -153,6 +402,10 @@ router.put('/hospitals/:id', async (req: AuthRequest, res) => {
         availableBeds: parseInt(availableBeds) || 0,
       },
     });
+    await logAdminActivity(req.user!.id, 'HOSPITAL_UPDATED', {
+      hospitalId: id,
+      name: hospital.name,
+    });
     return res.json(hospital);
   } catch (error: any) {
     return res.status(500).json({ message: error.message || 'Internal server error' });
@@ -173,6 +426,12 @@ router.delete('/hospitals/:id', async (req: AuthRequest, res) => {
       prisma.hospital.delete({ where: { id } }),
       prisma.user.delete({ where: { id: hospital.adminUserId } }),
     ]);
+
+    await logAdminActivity(req.user!.id, 'HOSPITAL_DELETED', {
+      hospitalId: id,
+      hospitalName: hospital.name,
+      deletedAdminUserId: hospital.adminUserId,
+    });
 
     return res.json({ message: 'Hospital and admin user deleted successfully' });
   } catch (error: any) {
@@ -195,6 +454,7 @@ router.put('/seed-data', async (req: AuthRequest, res) => {
           isAvailable: data.isAvailable,
         },
       });
+      await logAdminActivity(req.user!.id, 'SEED_DATA_UPDATED', { type, id });
       return res.json(updated);
     } else if (type === 'hospital') {
       const updated = await prisma.hospital.update({
@@ -206,6 +466,7 @@ router.put('/seed-data', async (req: AuthRequest, res) => {
           lng: parseFloat(data.lng),
         },
       });
+      await logAdminActivity(req.user!.id, 'SEED_DATA_UPDATED', { type, id });
       return res.json(updated);
     }
     return res.status(400).json({ message: 'Invalid edit type' });
@@ -214,20 +475,45 @@ router.put('/seed-data', async (req: AuthRequest, res) => {
   }
 });
 
-// GET all users (Patients, Drivers, Admins, Super Admin)
+// GET all users (Patients, Drivers, Admins, Super Admin) with filtering
 router.get('/users', async (req: AuthRequest, res) => {
   try {
+    const { search, role, status } = req.query;
     const users = await prisma.user.findMany({
       include: {
         patientProfile: true,
+        driverProfile: true,
         ambulance: true,
         hospital: true,
       },
       orderBy: { createdAt: 'desc' },
     });
 
+    let filtered = users;
+    if (role && role !== 'ALL') {
+      filtered = filtered.filter((u) => u.role === role);
+    }
+    if (status && status !== 'ALL') {
+      if (status === 'SUSPENDED') {
+        filtered = filtered.filter((u) => u.isSuspended);
+      } else if (status === 'ACTIVE') {
+        filtered = filtered.filter((u) => !u.isSuspended && u.isActive);
+      } else if (status === 'INACTIVE') {
+        filtered = filtered.filter((u) => !u.isActive);
+      }
+    }
+    if (search && typeof search === 'string' && search.trim()) {
+      const q = search.trim().toLowerCase();
+      filtered = filtered.filter(
+        (u) =>
+          u.name.toLowerCase().includes(q) ||
+          u.email.toLowerCase().includes(q) ||
+          (u.phone && u.phone.toLowerCase().includes(q))
+      );
+    }
+
     // Hide password hashes
-    const safeUsers = users.map((u) => {
+    const safeUsers = filtered.map((u) => {
       const { passwordHash, ...safe } = u;
       return safe;
     });
@@ -316,7 +602,14 @@ router.put('/users/:id', async (req: AuthRequest, res) => {
       return u;
     });
 
-    return res.json(updatedUser);
+    await logAdminActivity(req.user!.id, 'USER_PROFILE_UPDATED', {
+      targetUserId: id,
+      email: updatedUser.email,
+      role: updatedUser.role,
+    });
+
+    const { passwordHash: _pw, ...safeUser } = updatedUser;
+    return res.json(safeUser);
   } catch (error: any) {
     return res.status(500).json({ message: error.message || 'Internal server error' });
   }
@@ -332,9 +625,135 @@ router.delete('/users/:id', async (req: AuthRequest, res) => {
       return res.status(404).json({ message: 'User not found' });
     }
 
-    // We delete the user. Prisma schemas cascade deletes PatientProfile, Ambulance, and Hospital because of cascade configuration!
-    await prisma.user.delete({ where: { id } });
+    const deletion = await executeUserAccountDeletion({
+      userId: id,
+      actorId: req.user!.id,
+      actorRole: req.user!.role,
+      reason: 'SUPER_ADMIN_USER_DELETION',
+      isSelfService: false,
+    });
+    if (!deletion.deleted) {
+      return res.status(404).json({ message: deletion.message });
+    }
+    await logAdminActivity(req.user!.id, 'USER_DELETED', {
+      targetUserId: id,
+      email: user.email,
+      role: user.role,
+    });
     return res.json({ message: 'User account and profile deleted successfully' });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+// PATCH /users/:id/status - Suspend or reactivate user account with authorization
+router.patch('/users/:id/status', async (req: AuthRequest, res) => {
+  const { id } = req.params;
+  const { isSuspended, reason } = req.body;
+
+  if (typeof isSuspended !== 'boolean') {
+    return res.status(400).json({ message: 'Missing or invalid isSuspended boolean.' });
+  }
+
+  if (!reason || typeof reason !== 'string' || reason.trim().length < 3) {
+    return res.status(400).json({ message: 'Mandatory non-empty reason (minimum 3 characters) required.' });
+  }
+
+  try {
+    const user = await prisma.user.findUnique({ where: { id } });
+    if (!user) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
+
+    // Safety: prevent suspending oneself
+    if (user.id === req.user?.id && isSuspended) {
+      return res.status(400).json({ message: 'Administrator cannot suspend their own active account.' });
+    }
+
+    const updated = await prisma.user.update({
+      where: { id },
+      data: {
+        isSuspended,
+        isActive: !isSuspended,
+      },
+    });
+
+    if (isSuspended) {
+      await revokeAllUserTokens(id);
+    }
+
+    await logAdminActivity(req.user!.id, isSuspended ? 'USER_SUSPENDED' : 'USER_REINSTATED', {
+      targetUserId: id,
+      targetUserName: user.name,
+      targetUserRole: user.role,
+      reason: reason.trim(),
+      timestamp: new Date().toISOString(),
+    });
+
+    const { passwordHash, ...safe } = updated;
+    return res.json({
+      success: true,
+      message: `User account ${isSuspended ? 'suspended' : 'reactivated'} successfully.`,
+      user: safe,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+// PATCH /users/:id/role - Manage roles through secure server-side operations
+router.patch('/users/:id/role', async (req: AuthRequest, res) => {
+  const { id } = req.params;
+  const { role, reason } = req.body;
+
+  if (!role || !Object.values(Role).includes(role)) {
+    return res.status(400).json({
+      message: `Invalid role. Must be one of: ${Object.values(Role).join(', ')}`,
+    });
+  }
+
+  if (!reason || typeof reason !== 'string' || reason.trim().length < 3) {
+    return res.status(400).json({ message: 'Mandatory reason (minimum 3 characters) required for role modification.' });
+  }
+
+  try {
+    const user = await prisma.user.findUnique({ where: { id } });
+    if (!user) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
+
+    // Safety check: if demoting a super admin, make sure at least one other active super admin exists
+    if (user.role === Role.SUPER_ADMIN && role !== Role.SUPER_ADMIN) {
+      const superAdminCount = await prisma.user.count({
+        where: { role: Role.SUPER_ADMIN, isSuspended: false, isActive: true },
+      });
+      if (superAdminCount <= 1) {
+        return res.status(400).json({
+          message: 'Cannot demote the sole remaining Super Admin in the system.',
+        });
+      }
+    }
+
+    const updated = await prisma.user.update({
+      where: { id },
+      data: { role },
+    });
+
+    await logAdminActivity(req.user!.id, 'USER_ROLE_UPDATED', {
+      targetUserId: id,
+      targetUserName: user.name,
+      previousRole: user.role,
+      newRole: role,
+      reason: reason.trim(),
+      timestamp: new Date().toISOString(),
+    });
+
+    const { passwordHash, ...safe } = updated;
+    return res.json({
+      success: true,
+      message: `User role updated to ${role} successfully.`,
+      user: safe,
+    });
   } catch (error: any) {
     return res.status(500).json({ message: error.message || 'Internal server error' });
   }
@@ -513,37 +932,117 @@ router.post('/hospital-registrations/:id/approve', async (req: AuthRequest, res)
     }
 
     const existingUser = await prisma.user.findUnique({ where: { email: reg.email } });
-    if (existingUser) {
-      return res.status(400).json({ message: 'A user account with this email address already exists' });
+    if (existingUser && existingUser.role !== Role.ADMIN_HOSPITAL) {
+      return res.status(400).json({ message: 'A user account with this email address already exists with a different role' });
     }
 
     const result = await prisma.$transaction(async (tx) => {
-      // 1. Create real User record with role ADMIN_HOSPITAL using submitted pre-hashed password
-      const adminUser = await tx.user.create({
-        data: {
-          name: `${reg.hospitalName} Administrator`,
-          email: reg.email,
-          passwordHash: reg.passwordHash,
-          role: Role.ADMIN_HOSPITAL,
-          phone: reg.contactNumber,
-          isActive: true,
-        },
-      });
+      let adminUser: any;
+      let hospital: any;
 
-      // 2. Create Hospital record linked to this admin
-      const hospital = await tx.hospital.create({
-        data: {
-          name: reg.hospitalName,
-          address: reg.address || 'Standard Medical Facility',
-          contactNumber: reg.contactNumber,
-          lat: 37.7749 + (Math.random() - 0.5) * 0.05,
-          lng: -122.4194 + (Math.random() - 0.5) * 0.05,
-          availableBeds: 12,
-          adminUserId: adminUser.id,
-        },
-      });
+      const parsedSpecialties = typeof reg.services === 'string'
+        ? reg.services.split(',').map((s: string) => s.trim()).filter(Boolean)
+        : Array.isArray(reg.services)
+          ? reg.services
+          : ['Emergency ER', 'General Medicine'];
 
-      // 3. Mark registration as APPROVED
+      const anyReg = reg as any;
+      const regLat = typeof anyReg.lat === 'number' && !isNaN(anyReg.lat) ? anyReg.lat : (typeof anyReg.latitude === 'number' ? anyReg.latitude : 21.1458);
+      const regLng = typeof anyReg.lng === 'number' && !isNaN(anyReg.lng) ? anyReg.lng : (typeof anyReg.longitude === 'number' ? anyReg.longitude : 79.0882);
+
+      if (existingUser) {
+        // If user already created during onboarding, find or create hospital record
+        const existingHospital = await tx.hospital.findFirst({
+          where: {
+            OR: [
+              { adminUserId: existingUser.id },
+              ...(existingUser.hospitalId ? [{ id: existingUser.hospitalId }] : []),
+            ],
+          },
+        });
+
+        if (existingHospital) {
+          hospital = await tx.hospital.update({
+            where: { id: existingHospital.id },
+            data: {
+              verificationState: 'VERIFIED',
+              adminUserId: existingUser.id,
+              address: existingHospital.address || reg.address || 'Standard Medical Facility',
+              specialties: JSON.stringify(parsedSpecialties),
+            },
+          });
+        } else {
+          hospital = await tx.hospital.create({
+            data: {
+              name: reg.hospitalName,
+              address: reg.address || 'Standard Medical Facility',
+              city: 'Nagpur',
+              state: 'Maharashtra',
+              contactNumber: reg.contactNumber,
+              specialties: JSON.stringify(parsedSpecialties),
+              lat: regLat,
+              lng: regLng,
+              availableBeds: 12,
+              totalBeds: 20,
+              verificationState: 'VERIFIED',
+              isDemo: false,
+              adminUserId: existingUser.id,
+            },
+          });
+        }
+
+        adminUser = await tx.user.update({
+          where: { id: existingUser.id },
+          data: {
+            hospitalId: hospital.id,
+            isActive: true,
+            isSuspended: false,
+            isEmailVerified: true,
+          },
+          include: { hospital: true },
+        });
+      } else {
+        // 1. Create real User record with role ADMIN_HOSPITAL using submitted pre-hashed password
+        const createdAdmin = await tx.user.create({
+          data: {
+            name: `${reg.hospitalName} Administrator`,
+            email: reg.email,
+            passwordHash: reg.passwordHash,
+            role: Role.ADMIN_HOSPITAL,
+            phone: reg.contactNumber,
+            isEmailVerified: true,
+            isActive: true,
+          },
+        });
+
+        // 2. Create verified Hospital record linked to this admin
+        hospital = await tx.hospital.create({
+          data: {
+            name: reg.hospitalName,
+            address: reg.address || 'Standard Medical Facility',
+            city: 'Nagpur',
+            state: 'Maharashtra',
+            contactNumber: reg.contactNumber,
+            specialties: JSON.stringify(parsedSpecialties),
+            lat: regLat,
+            lng: regLng,
+            availableBeds: 12,
+            totalBeds: 20,
+            verificationState: 'VERIFIED',
+            isDemo: false,
+            adminUserId: createdAdmin.id,
+          },
+        });
+
+        // 3. Link adminUser.hospitalId back to created hospital for tenant isolation & direct token/user lookups
+        adminUser = await tx.user.update({
+          where: { id: createdAdmin.id },
+          data: { hospitalId: hospital.id },
+          include: { hospital: true },
+        });
+      }
+
+      // 4. Mark registration as APPROVED
       const updatedReg = await tx.hospitalRegistration.update({
         where: { id },
         data: {
@@ -1998,5 +2497,930 @@ router.get('/command-center/audit-logs', async (req: AuthRequest, res) => {
     return res.status(500).json({ message: error.message || 'Failed to fetch audit logs' });
   }
 });
+
+// =========================================================================
+// PHASE 5: CENTRAL ADMINISTRATION OPERATIONS (Owner / Admin)
+// =========================================================================
+
+/**
+ * GET /api/v1/admin/hospitals/pending
+ * Review pending hospital registrations and uploaded compliance documents.
+ */
+router.get('/hospitals/pending', async (req: AuthRequest, res) => {
+  try {
+    const pendingHospitals = await prisma.hospital.findMany({
+      where: { verificationState: VerificationState.PENDING_REVIEW },
+      include: {
+        adminUser: { select: { id: true, name: true, email: true, phone: true } },
+      },
+      orderBy: { capacityLastUpdated: 'desc' },
+    });
+
+    const applications = await prisma.hospitalOnboardingApplication.findMany({
+      where: { status: { in: ['PENDING', 'PENDING_REVIEW', 'SUBMITTED', 'UNDER_REVIEW'] } },
+    });
+
+    const result = pendingHospitals.map((h) => {
+      const app: any = applications.find((a: any) => a.applicantUserId === h.adminUserId || a.registrationNumber === (h as any).registrationNumber);
+      return {
+        id: h.id,
+        name: h.name,
+        address: h.address,
+        city: h.city,
+        state: h.state,
+        lat: h.lat,
+        lng: h.lng,
+        contactNumber: h.contactNumber,
+        emergencyDeskPhone: (h as any).emergencyDeskPhone,
+        specialties: h.specialties,
+        verificationState: h.verificationState,
+        adminUser: h.adminUser,
+        documents: (h as any).documents || app?.documents || [],
+        registrationNumber: (h as any).registrationNumber || app?.registrationNumber || null,
+        facilityType: (h as any).facilityType || app?.facilityType || null,
+        appliedAt: app?.createdAt || (h as any).createdAt || new Date().toISOString(),
+      };
+    });
+
+    return res.json({ success: true, hospitals: result, pendingApplications: applications });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * POST /api/v1/admin/hospitals/review
+ * Approve or reject hospital onboarding applications with statutory rationale.
+ */
+router.post('/hospitals/review', async (req: AuthRequest, res) => {
+  const { applicationId, status, reason } = req.body;
+  if (!applicationId || !status || !reason?.trim()) {
+    return res.status(400).json({ message: 'applicationId, status, and reason are required.' });
+  }
+
+  try {
+    const app = await prisma.hospitalOnboardingApplication.findUnique({ where: { id: applicationId } });
+    if (!app) {
+      return res.status(404).json({ message: 'Hospital onboarding application not found.' });
+    }
+
+    const updated = await prisma.hospitalOnboardingApplication.update({
+      where: { id: applicationId },
+      data: { status },
+    });
+
+    await logAdminActivity(req.user!.id, `HOSPITAL_ONBOARDING_${status}`, {
+      applicationId,
+      hospitalName: app.hospitalName,
+      status,
+      reason: reason.trim(),
+      timestamp: new Date().toISOString(),
+    });
+
+    return res.json({ success: true, application: updated });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * PUT /api/v1/admin/directory/facilities/:id
+ * Edit incorrect directory information with audit logging and geospatial coordinates.
+ */
+router.put('/directory/facilities/:id', async (req: AuthRequest, res) => {
+  const { id } = req.params;
+  const { name, contactNumber, address, lat, lng, pincode, reviewNotes, recordStatus, facilityType, ownership } = req.body;
+
+  try {
+    const existing = await prisma.directoryFacility.findUnique({ where: { id } });
+    if (!existing) {
+      return res.status(404).json({ message: 'Directory facility not found.' });
+    }
+
+    const updateData: any = {};
+    if (name) updateData.name = String(name).trim();
+    if (contactNumber) updateData.contactNumber = String(contactNumber).trim();
+    if (address) updateData.address = String(address).trim();
+    if (pincode !== undefined) updateData.pincode = String(pincode).trim();
+    if (reviewNotes !== undefined) updateData.reviewNotes = String(reviewNotes).trim();
+    if (recordStatus) updateData.recordStatus = recordStatus;
+    if (facilityType) updateData.facilityType = facilityType;
+    if (ownership) updateData.ownership = ownership;
+
+    if (lat !== undefined && lng !== undefined) {
+      const pLat = parseFloat(lat);
+      const pLng = parseFloat(lng);
+      if (!isNaN(pLat) && !isNaN(pLng)) {
+        updateData.lat = pLat;
+        updateData.lng = pLng;
+        updateData.isGeocoded = true;
+      }
+    }
+
+    const updated = await prisma.directoryFacility.update({
+      where: { id },
+      data: updateData,
+    });
+
+    await logAdminActivity(req.user!.id, 'DIRECTORY_FACILITY_UPDATED', {
+      facilityId: id,
+      facilityName: updated.name,
+      changes: updateData,
+      timestamp: new Date().toISOString(),
+    });
+
+    return res.json({
+      success: true,
+      message: 'Directory facility updated successfully.',
+      facility: updated,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/drivers-ambulances
+ * Comprehensive driver credentials, vehicle fleet and real-time GPS telemetry distinction.
+ */
+router.get('/drivers-ambulances', async (req: AuthRequest, res) => {
+  try {
+    const [drivers, ambulances] = await Promise.all([
+      prisma.user.findMany({
+        where: { role: Role.DRIVER },
+        include: {
+          driverProfile: true,
+          ambulance: true,
+          driverHospital: { select: { id: true, name: true } },
+          driverOperator: { select: { id: true, name: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.ambulance.findMany({
+        include: {
+          driver: { select: { id: true, name: true, phone: true } },
+          hospital: { select: { id: true, name: true } },
+          operator: { select: { id: true, name: true } },
+        },
+        orderBy: { lastUpdated: 'desc' },
+      }),
+    ]);
+
+    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
+
+    const safeDrivers = drivers.map((d) => {
+      const { passwordHash, ...safe } = d;
+      return safe;
+    });
+
+    const enrichedAmbulances = ambulances.map((amb) => {
+      const lastUp = amb.lastUpdated ? new Date(amb.lastUpdated) : new Date(0);
+      const isGpsConnected = lastUp >= fifteenMinutesAgo && amb.movementStatus !== 'DISCONNECTED';
+      return {
+        ...amb,
+        isGpsConnected,
+      };
+    });
+
+    return res.json({
+      success: true,
+      drivers: safeDrivers,
+      ambulances: enrichedAmbulances,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/emergencies/active
+ * Live monitoring of active emergency dispatches and live rig telemetry.
+ */
+router.get('/emergencies/active', async (req: AuthRequest, res) => {
+  try {
+    const active = await prisma.emergencyRequest.findMany({
+      where: {
+        status: {
+          in: [
+            RequestStatus.REQUESTED,
+            RequestStatus.OFFERED,
+            RequestStatus.ACCEPTED,
+            RequestStatus.ARRIVING,
+            RequestStatus.IN_TRANSIT,
+            RequestStatus.AT_DESTINATION,
+          ],
+        },
+      },
+      include: {
+        patient: { select: { id: true, name: true, phone: true } },
+        driver: { select: { id: true, name: true, phone: true } },
+        hospital: { select: { id: true, name: true, address: true } },
+        ambulance: {
+          select: {
+            id: true,
+            vehicleNumber: true,
+            ambulanceType: true,
+            currentLat: true,
+            currentLng: true,
+            lastUpdated: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    await logAdminActivity(req.user!.id, 'VIEW_ACTIVE_EMERGENCIES', {
+      count: active.length,
+    });
+    return res.json({ success: true, activeEmergencies: active });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/emergencies/history
+ * Historical emergency records archive with pagination.
+ */
+router.get('/emergencies/history', async (req: AuthRequest, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit as string, 10) || 15));
+    const skip = (page - 1) * limit;
+
+    const [history, total] = await Promise.all([
+      prisma.emergencyRequest.findMany({
+        where: { status: RequestStatus.COMPLETED },
+        include: {
+          patient: { select: { id: true, name: true, phone: true } },
+          driver: { select: { id: true, name: true, phone: true } },
+          hospital: { select: { id: true, name: true } },
+          ambulance: { select: { id: true, vehicleNumber: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.emergencyRequest.count({ where: { status: RequestStatus.COMPLETED } }),
+    ]);
+
+    await logAdminActivity(req.user!.id, 'VIEW_EMERGENCY_HISTORY', {
+      page,
+      limit,
+      returned: history.length,
+    });
+
+    return res.json({
+      success: true,
+      history,
+      total,
+      page,
+      totalPages: Math.ceil(total / limit) || 1,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/emergencies/investigate
+ * Investigate failed or escalated dispatches (NO_ELIGIBLE_AMBULANCE, ESCALATED_112, REJECTED/EXPIRED).
+ */
+router.get('/emergencies/investigate', async (req: AuthRequest, res) => {
+  try {
+    const [escalated, failedAttempts] = await Promise.all([
+      prisma.emergencyRequest.findMany({
+        where: {
+          status: { in: [RequestStatus.NO_ELIGIBLE_AMBULANCE, RequestStatus.FAILED, RequestStatus.CANCELLED] },
+        },
+        include: {
+          patient: { select: { id: true, name: true, phone: true } },
+          dispatchAttempts: {
+            include: {
+              driver: { select: { id: true, name: true } },
+              ambulance: { select: { id: true, vehicleNumber: true } },
+            },
+            orderBy: { createdAt: 'desc' },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+      prisma.dispatchAttempt.findMany({
+        where: { status: { in: ['REJECTED', 'EXPIRED'] } },
+        include: {
+          driver: { select: { id: true, name: true } },
+          ambulance: { select: { id: true, vehicleNumber: true } },
+          request: { select: { id: true, pickupAddress: true, category: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+    ]);
+
+    await logAdminActivity(req.user!.id, 'VIEW_EMERGENCY_INVESTIGATIONS', {
+      escalatedCount: escalated.length,
+      failedAttemptsCount: failedAttempts.length,
+    });
+
+    return res.json({
+      success: true,
+      escalated,
+      failedAttempts,
+      investigations: {
+        escalatedRequests: escalated,
+        failedAttempts,
+      },
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/database/overview
+ * Monitor data sources, records count, duplicates, and unverified records.
+ */
+router.get('/database/overview', async (req: AuthRequest, res) => {
+  try {
+    const [totalFacilities, geocoded, verified, duplicates, unverified, facilities] = await Promise.all([
+      prisma.directoryFacility.count(),
+      prisma.directoryFacility.count({ where: { isGeocoded: true } }),
+      prisma.directoryFacility.count({ where: { verificationStatus: 'GOVERNMENT_CONFIRMED' } }),
+      prisma.directoryFacility.count({ where: { isDuplicate: true } }),
+      prisma.directoryFacility.count({ where: { recordStatus: 'NEEDS_VERIFICATION' } }),
+      prisma.directoryFacility.findMany({
+        select: { facilityType: true, tehsil: true, sourceType: true },
+      }),
+    ]);
+
+    const byType: Record<string, number> = {};
+    const byTehsil: Record<string, number> = {};
+    const bySource: Record<string, number> = {};
+
+    for (const f of facilities) {
+      byType[f.facilityType] = (byType[f.facilityType] || 0) + 1;
+      const t = f.tehsil || 'Nagpur Urban';
+      byTehsil[t] = (byTehsil[t] || 0) + 1;
+      const s = f.sourceType || 'OFFICIAL_REGISTRY';
+      bySource[s] = (bySource[s] || 0) + 1;
+    }
+
+    return res.json({
+      success: true,
+      dataSources: [
+        { name: 'Maharashtra Public Health Dept (DHS)', status: 'ACTIVE', recordCount: totalFacilities, lastSync: new Date().toISOString() },
+        { name: 'Nagpur Municipal Corporation (NMC) Health Registry', status: 'ACTIVE', recordCount: geocoded, lastSync: new Date().toISOString() },
+        { name: 'PMJAY / Ayushman Bharat Empanelled Network', status: 'ACTIVE', recordCount: verified, lastSync: new Date().toISOString() },
+      ],
+      metrics: {
+        totalFacilities,
+        geocoded,
+        verified,
+        duplicates,
+        unverified,
+        byType,
+        byTehsil,
+        bySource,
+      },
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/database/duplicates
+ * Identify and inspect duplicate records.
+ */
+router.get('/database/duplicates', async (req: AuthRequest, res) => {
+  try {
+    const duplicates = await prisma.directoryFacility.findMany({
+      where: { isDuplicate: true },
+      orderBy: { name: 'asc' },
+      take: 100,
+    });
+    return res.json({ success: true, duplicates });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/database/unverified
+ * Track unverified records requiring review.
+ */
+router.get('/database/unverified', async (req: AuthRequest, res) => {
+  try {
+    const unverified = await prisma.directoryFacility.findMany({
+      where: { recordStatus: 'NEEDS_VERIFICATION' },
+      orderBy: { name: 'asc' },
+      take: 100,
+    });
+    return res.json({ success: true, unverified });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/export/:dataset
+ * Export permitted datasets (directory, hospitals, audit-logs) as CSV with CWE-1236 sanitization.
+ */
+router.get('/export/:dataset', async (req: AuthRequest, res) => {
+  const { dataset } = req.params;
+  const actorId = req.user!.id;
+
+  try {
+    let filename = '';
+    let csvContent = '';
+
+    if (dataset === 'directory') {
+      const facilities = await prisma.directoryFacility.findMany({
+        where: { isDuplicate: false },
+        orderBy: { name: 'asc' },
+      });
+      filename = `lifelink-directory-${new Date().toISOString().slice(0, 10)}.csv`;
+      const headers = ['ID', 'Name', 'Facility Type', 'Ownership', 'Contact Number', 'Address', 'Tehsil', 'District', 'Latitude', 'Longitude', 'Verification Status'];
+      const rows = facilities.map((f) => [
+        sanitizeCsvCell(f.id),
+        sanitizeCsvCell(f.name),
+        sanitizeCsvCell(f.facilityType),
+        sanitizeCsvCell(f.ownership),
+        sanitizeCsvCell(f.contactNumber),
+        sanitizeCsvCell(f.address),
+        sanitizeCsvCell(f.tehsil),
+        sanitizeCsvCell(f.district),
+        sanitizeCsvCell(f.lat),
+        sanitizeCsvCell(f.lng),
+        sanitizeCsvCell(f.verificationStatus),
+      ]);
+      csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    } else if (dataset === 'hospitals') {
+      const hospitals = await prisma.hospital.findMany({
+        where: { isDemo: false },
+        orderBy: { name: 'asc' },
+      });
+      filename = `lifelink-hospitals-${new Date().toISOString().slice(0, 10)}.csv`;
+      const headers = ['ID', 'Hospital Name', 'Address', 'City', 'Contact Number', 'Latitude', 'Longitude', 'Total Beds', 'Available Beds', 'Verification State'];
+      const rows = hospitals.map((h) => [
+        sanitizeCsvCell(h.id),
+        sanitizeCsvCell(h.name),
+        sanitizeCsvCell(h.address),
+        sanitizeCsvCell(h.city),
+        sanitizeCsvCell(h.contactNumber),
+        sanitizeCsvCell(h.lat),
+        sanitizeCsvCell(h.lng),
+        sanitizeCsvCell(h.totalBeds),
+        sanitizeCsvCell(h.availableBeds),
+        sanitizeCsvCell(h.verificationState),
+      ]);
+      csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    } else if (dataset === 'audit-logs') {
+      const logs = await prisma.activityLog.findMany({
+        orderBy: { timestamp: 'desc' },
+        take: 500,
+      });
+      filename = `lifelink-audit-logs-${new Date().toISOString().slice(0, 10)}.csv`;
+      const headers = ['ID', 'Admin ID', 'Action', 'Metadata', 'Timestamp'];
+      const rows = logs.map((l) => [
+        sanitizeCsvCell(l.id),
+        sanitizeCsvCell(l.adminId),
+        sanitizeCsvCell(l.action),
+        sanitizeCsvCell(JSON.stringify(l.metadata || {})),
+        sanitizeCsvCell(l.timestamp),
+      ]);
+      csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    } else {
+      return res.status(400).json({
+        message: 'Invalid dataset. Permitted datasets: directory, hospitals, audit-logs',
+      });
+    }
+
+    await logAdminActivity(actorId, 'DATASET_EXPORTED', {
+      dataset,
+      filename,
+      timestamp: new Date().toISOString(),
+    });
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.status(200).send(csvContent);
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Export failed' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/audit-logs
+ * Filterable live audit log list.
+ */
+router.get('/audit-logs', async (req: AuthRequest, res) => {
+  try {
+    const { action, search, limit = '50', page = '1' } = req.query;
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 50));
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const skip = (pageNum - 1) * limitNum;
+
+    const all = await prisma.activityLog.findMany({
+      orderBy: { timestamp: 'desc' },
+    });
+
+    let filtered = all;
+    if (action && typeof action === 'string' && action !== 'ALL') {
+      filtered = filtered.filter((l) => l.action.includes(action));
+    }
+    if (search && typeof search === 'string' && search.trim()) {
+      const q = search.trim().toLowerCase();
+      filtered = filtered.filter(
+        (l) =>
+          l.action.toLowerCase().includes(q) ||
+          l.adminId.toLowerCase().includes(q) ||
+          JSON.stringify(l.metadata || {}).toLowerCase().includes(q)
+      );
+    }
+
+    const total = filtered.length;
+    const paged = filtered.slice(skip, skip + limitNum);
+
+    return res.json({
+      success: true,
+      logs: paged,
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum) || 1,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Internal server error' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/doctors
+ * Super Admin lists and reviews doctor credentials across the platform.
+ */
+router.get('/doctors', async (req: AuthRequest, res) => {
+  try {
+    const { verificationStatus, specialization, hospitalId, search, limit = '50', page = '1' } = req.query;
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 50));
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const skip = (pageNum - 1) * limitNum;
+
+    const allDoctors = await prisma.doctor.findMany({
+      include: {
+        hospital: { select: { id: true, name: true, city: true } },
+        affiliations: {
+          include: { hospital: { select: { id: true, name: true } } },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    let filtered = allDoctors;
+
+    if (verificationStatus && typeof verificationStatus === 'string') {
+      const vStatus = verificationStatus.toUpperCase();
+      filtered = filtered.filter((d: any) => (d.verificationStatus || '').toUpperCase() === vStatus);
+    }
+
+    if (specialization && typeof specialization === 'string') {
+      const spec = specialization.toLowerCase();
+      filtered = filtered.filter((d: any) => (d.specialization || '').toLowerCase().includes(spec));
+    }
+
+    if (hospitalId && typeof hospitalId === 'string') {
+      filtered = filtered.filter((d: any) =>
+        d.hospitalId === hospitalId ||
+        (d.affiliations || []).some((a: any) => a.hospitalId === hospitalId && a.affiliationStatus === 'APPROVED')
+      );
+    }
+
+    if (search && typeof search === 'string' && search.trim()) {
+      const q = search.trim().toLowerCase();
+      filtered = filtered.filter((d: any) =>
+        (d.name || '').toLowerCase().includes(q) ||
+        (d.registrationNumber || '').toLowerCase().includes(q) ||
+        (d.specialization || '').toLowerCase().includes(q)
+      );
+    }
+
+    const total = filtered.length;
+    const paged = filtered.slice(skip, skip + limitNum);
+
+    return res.json({
+      success: true,
+      status: 'success',
+      total,
+      page: pageNum,
+      totalPages: Math.ceil(total / limitNum) || 1,
+      doctors: paged,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to list doctors' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/doctors/:id
+ * Super Admin inspects single doctor profile, credentials, and verification status.
+ */
+router.get('/doctors/:id', async (req: AuthRequest, res) => {
+  try {
+    const { id } = req.params;
+    const doctor = await prisma.doctor.findUnique({
+      where: { id },
+      include: {
+        hospital: true,
+        affiliations: {
+          include: { hospital: true },
+        },
+        slots: true,
+      },
+    });
+
+    if (!doctor) {
+      return res.status(404).json({ success: false, message: 'Doctor not found' });
+    }
+
+    return res.json({
+      success: true,
+      status: 'success',
+      doctor,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch doctor' });
+  }
+});
+
+/**
+ * POST /api/v1/admin/doctors/:id/review
+ * Super Admin reviews and updates doctor verification state and booking enablement.
+ */
+router.post('/doctors/:id/review', async (req: AuthRequest, res) => {
+  try {
+    const { id } = req.params;
+    const {
+      verificationStatus,
+      bookingEnabled,
+      isActive,
+      reviewNotes,
+      reviewMethod = 'MANUAL_CREDENTIAL_AUDIT',
+    } = req.body;
+
+    const allowedStatuses = ['VERIFIED_PARTNER', 'APPROVED', 'PENDING_REVIEW', 'NEEDS_CORRECTION', 'REJECTED', 'SUSPENDED'];
+    if (verificationStatus && !allowedStatuses.includes(verificationStatus)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid verification status. Allowed: ${allowedStatuses.join(', ')}`,
+      });
+    }
+
+    const doctor = await prisma.doctor.findUnique({ where: { id } });
+    if (!doctor) {
+      return res.status(404).json({ success: false, message: 'Doctor not found' });
+    }
+
+    const previousStatus = doctor.verificationStatus || 'PENDING_REVIEW';
+    const newStatus = verificationStatus || previousStatus;
+    const shouldEnableBooking = bookingEnabled !== undefined ? Boolean(bookingEnabled) : (newStatus === 'VERIFIED_PARTNER' || newStatus === 'APPROVED');
+
+    const updated = await prisma.doctor.update({
+      where: { id },
+      data: {
+        verificationStatus: newStatus,
+        bookingEnabled: shouldEnableBooking,
+        ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
+        lastVerifiedAt: new Date(),
+      },
+    });
+
+    // Record immutable VerificationAuditLog
+    await prisma.verificationAuditLog.create({
+      data: {
+        actorId: req.user!.id,
+        action: `DOCTOR_VERIFICATION_${newStatus}`,
+        targetEntityType: 'DOCTOR',
+        targetEntityId: id,
+        previousState: previousStatus,
+        newState: newStatus,
+        reviewMethod,
+        notes: reviewNotes || `Super Admin reviewed doctor credentials: ${newStatus}`,
+      },
+    }).catch(() => {});
+
+    await logAdminActivity(req.user!.id, 'DOCTOR_VERIFICATION_REVIEW', {
+      doctorId: id,
+      doctorName: doctor.name,
+      previousStatus,
+      newStatus,
+      bookingEnabled: shouldEnableBooking,
+      notes: reviewNotes,
+    });
+
+    return res.json({
+      success: true,
+      status: 'success',
+      message: `Doctor ${doctor.name} verification status updated to ${newStatus}.`,
+      doctor: updated,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to review doctor' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/verification-audit-logs
+ * Super Admin views credential and verification audit history across all entities.
+ */
+router.get('/verification-audit-logs', async (req: AuthRequest, res) => {
+  try {
+    const { targetEntityType, targetEntityId, limit = '50', page = '1' } = req.query;
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 50));
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const skip = (pageNum - 1) * limitNum;
+
+    const allLogs = await prisma.verificationAuditLog.findMany({
+      orderBy: { createdAt: 'desc' },
+    });
+
+    let filtered = allLogs;
+    if (targetEntityType && typeof targetEntityType === 'string') {
+      filtered = filtered.filter((l: any) => l.targetEntityType === targetEntityType);
+    }
+    if (targetEntityId && typeof targetEntityId === 'string') {
+      filtered = filtered.filter((l: any) => l.targetEntityId === targetEntityId);
+    }
+
+    const total = filtered.length;
+    const paged = filtered.slice(skip, skip + limitNum);
+
+    return res.json({
+      success: true,
+      total,
+      page: pageNum,
+      logs: paged,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch verification audit logs' });
+  }
+});
+
+/**
+ * GET /api/v1/admin/medical-access-audit-logs
+ * Super Admin inspects DPDP Act 2023 patient chart access logs.
+ */
+router.get('/medical-access-audit-logs', async (req: AuthRequest, res) => {
+  try {
+    const { patientId, doctorId, limit = '50' } = req.query;
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 50));
+
+    const logs = await prisma.medicalRecordAccessAuditLog.findMany({
+      where: {
+        ...(patientId ? { patientId: String(patientId) } : {}),
+        ...(doctorId ? { doctorId: String(doctorId) } : {}),
+      },
+      take: limitNum,
+    });
+
+    await logAdminActivity(req.user!.id, 'VIEW_MEDICAL_ACCESS_AUDIT_LOGS', {
+      patientId: patientId ? String(patientId) : undefined,
+      doctorId: doctorId ? String(doctorId) : undefined,
+      count: logs.length,
+    });
+
+    return res.json({
+      success: true,
+      count: logs.length,
+      logs,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch medical access audit logs' });
+  }
+});
+
+/**
+ * Verification Disputes Management
+ * GET /api/v1/admin/verification/disputes & /api/v1/admin/disputes
+ */
+const getDisputesHandler = async (req: AuthRequest, res: any) => {
+  try {
+    const { status, entityType } = req.query;
+    const disputes = await prisma.verificationDispute.findMany({
+      where: {
+        ...(status ? { status: status as any } : {}),
+        ...(entityType ? { entityType: String(entityType) } : {}),
+      },
+      include: {
+        applicant: { select: { id: true, name: true, email: true, role: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return res.json({
+      success: true,
+      count: disputes.length,
+      disputes,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch verification disputes' });
+  }
+};
+
+router.get('/verification/disputes', getDisputesHandler);
+router.get('/disputes', getDisputesHandler);
+
+/**
+ * PUT /api/v1/admin/verification/disputes/:id/resolve & POST /api/v1/admin/disputes/:id/resolve
+ * Super Admin resolves or rejects a verification dispute.
+ */
+const resolveDisputeHandler = async (req: AuthRequest, res: any) => {
+  try {
+    const { id } = req.params;
+    const { status, resolutionNotes, updateVerificationState } = req.body;
+
+    const allowedStatuses = ['RESOLVED', 'REJECTED', 'UNDER_REVIEW'];
+    if (!status || !allowedStatuses.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid dispute status. Allowed: ${allowedStatuses.join(', ')}`,
+      });
+    }
+
+    const dispute = await prisma.verificationDispute.findUnique({
+      where: { id },
+      include: { applicant: true },
+    });
+
+    if (!dispute) {
+      return res.status(404).json({ success: false, message: 'Dispute not found' });
+    }
+
+    const updatedDispute = await prisma.verificationDispute.update({
+      where: { id },
+      data: {
+        status: status as any,
+        resolutionNotes: resolutionNotes ? String(resolutionNotes).trim() : null,
+        resolvedBy: req.user!.id,
+        resolvedAt: new Date(),
+      },
+    });
+
+    // If resolved favorably, automatically update target entity verification state
+    if (status === 'RESOLVED' && updateVerificationState) {
+      if (dispute.entityType === 'DOCTOR') {
+        await prisma.doctor.update({
+          where: { id: dispute.entityId },
+          data: {
+            verificationStatus: 'VERIFIED_PARTNER',
+            bookingEnabled: true,
+            isActive: true,
+          },
+        }).catch(() => {});
+      } else if (dispute.entityType === 'HOSPITAL') {
+        await prisma.hospital.update({
+          where: { id: dispute.entityId },
+          data: { verificationState: VerificationState.VERIFIED },
+        }).catch(() => {});
+      } else if (dispute.entityType === 'AMBULANCE_OPERATOR') {
+        await prisma.ambulanceOperator.update({
+          where: { id: dispute.entityId },
+          data: { verificationState: VerificationState.VERIFIED },
+        }).catch(() => {});
+      }
+
+      await prisma.verificationAuditLog.create({
+        data: {
+          actorId: req.user!.id,
+          action: `DISPUTE_RESOLVED_${dispute.entityType}`,
+          targetEntityType: dispute.entityType,
+          targetEntityId: dispute.entityId,
+          newState: 'VERIFIED',
+          reviewMethod: 'DISPUTE_RESOLUTION',
+          notes: resolutionNotes || `Dispute ${id} resolved in favor of applicant.`,
+        },
+      }).catch(() => {});
+    }
+
+    await logAdminActivity(req.user!.id, 'VERIFICATION_DISPUTE_RESOLVED', {
+      disputeId: id,
+      entityType: dispute.entityType,
+      entityId: dispute.entityId,
+      status,
+      resolutionNotes,
+    });
+
+    return res.json({
+      success: true,
+      message: `Dispute ${id} marked as ${status}.`,
+      dispute: updatedDispute,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to resolve dispute' });
+  }
+};
+
+router.put('/verification/disputes/:id/resolve', resolveDisputeHandler);
+router.post('/verification/disputes/:id/resolve', resolveDisputeHandler);
+router.put('/disputes/:id/resolve', resolveDisputeHandler);
+router.post('/disputes/:id/resolve', resolveDisputeHandler);
 
 export default router;

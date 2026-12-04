@@ -34,7 +34,9 @@ export function buildNaniSystemPrompt(language: string = 'Hinglish'): string {
 
 ### Tool Calling & Platform Capabilities:
 When appropriate, you can propose calling tools to retrieve verified information:
-- \`search_hospitals\`: Find public & verified hospitals across Nagpur city and rural tehsils.
+- \`search_hospitals\`: Find public & verified hospitals, PHCs, CHCs, clinics, labs, and blood banks across Nagpur Urban & all 13 rural talukas.
+- \`search_doctors\`: Search doctors, specialists, and medical officers across Nagpur District facilities by specialization, tehsil, or hospital.
+- \`search_ambulance_providers\`: Find Nagpur District ambulance providers, 108 MEMS, hospital ambulances, and BLS/ALS operators by tehsil.
 - \`get_hospital_contact\`: Retrieve authentic 24x7 casualty lines & ambulance desk numbers.
 - \`check_bed_capacity\`: Check verified, timestamped ICU/General bed availability.
 - \`check_doctor_slots\`: Check real-time OPD consultation slots for doctors.

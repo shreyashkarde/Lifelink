@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSocket } from '../context/SocketContext';
-import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet';
+import { LeafletMap, type AmbulanceMarkerItem } from '../components/LeafletMap';
+import { isValidCoordinate } from '../services/locationService';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 import { HeartbeatLoader } from '../components/ui/HeartbeatLoader';
 import { ConfirmationModal } from '../components/ui/ConfirmationModal';
@@ -35,12 +36,23 @@ import {
   RefreshCw,
   X,
   Radio,
-  BarChart3
+  BarChart3,
+  Stethoscope,
+  AlertOctagon,
 } from 'lucide-react';
 import { CommandCenterView } from '../components/admin/CommandCenterView';
 import { AnalyticsReportingView } from '../components/admin/AnalyticsReportingView';
 import { NagpurDirectoryManagement } from '../components/admin/NagpurDirectoryManagement';
 import { NetworkActivationConsole } from '../components/admin/NetworkActivationConsole';
+import { OverviewSection } from '../components/admin/OverviewSection';
+import { UserManagementSection } from '../components/admin/UserManagementSection';
+import { HospitalManagementSection } from '../components/admin/HospitalManagementSection';
+import { FleetDriversSection } from '../components/admin/FleetDriversSection';
+import { EmergencyMonitoringSection } from '../components/admin/EmergencyMonitoringSection';
+import { DatabaseManagementSection } from '../components/admin/DatabaseManagementSection';
+import { SecurityAuditSection } from '../components/admin/SecurityAuditSection';
+import { DoctorVerificationSection } from '../components/admin/DoctorVerificationSection';
+import { VerificationDisputesSection } from '../components/admin/VerificationDisputesSection';
 
 // Custom icons
 const hospitalIcon = L.divIcon({
@@ -65,13 +77,33 @@ const driverIconOffline = L.divIcon({
 });
 
 export const SuperAdminDashboard: React.FC = () => {
-  const { logout, apiFetch } = useAuth();
+  const { logout, apiFetch, token } = useAuth();
   const { socket } = useSocket();
+  const authToken = token || localStorage.getItem('token') || '';
 
   // Active view tab
   const [activeTab, setActiveTab] = useState<
-    'COMMAND_CENTER' | 'ANALYTICS' | 'DIRECTORY' | 'ACTIVATION' | 'TELEMETRY' | 'HOSPITALS' | 'HOSPITAL_ADMINS' | 'REGISTRATIONS' | 'ACTIVITY_LOGS' | 'SEED' | 'USERS'
-  >('COMMAND_CENTER');
+    | 'OVERVIEW'
+    | 'USERS'
+    | 'HOSPITALS'
+    | 'DOCTORS'
+    | 'DISPUTES'
+    | 'FLEET'
+    | 'EMERGENCIES'
+    | 'DATABASE'
+    | 'SECURITY'
+    | 'COMMAND_CENTER'
+    | 'ANALYTICS'
+    | 'DIRECTORY'
+    | 'ACTIVATION'
+    | 'TELEMETRY'
+    | 'HOSPITAL_ADMINS'
+    | 'REGISTRATIONS'
+    | 'ACTIVITY_LOGS'
+    | 'SEED'
+    | 'HOSPITAL_PARTNERS_LEGACY'
+    | 'USERS_LEGACY'
+  >('OVERVIEW');
 
   // Server telemetry data
   const [telemetry, setTelemetry] = useState<any>({
@@ -160,7 +192,7 @@ export const SuperAdminDashboard: React.FC = () => {
     isOpen: false,
     title: '',
     description: '',
-    onConfirm: async () => {},
+    onConfirm: async () => { },
   });
   const [confirmActionLoading, setConfirmActionLoading] = useState(false);
 
@@ -526,157 +558,208 @@ export const SuperAdminDashboard: React.FC = () => {
 
       {/* Main Container */}
       <div className="max-w-7xl w-full mx-auto p-4 md:p-6 flex-1 flex flex-col md:flex-row gap-6 transition-colors">
-        
+
         {/* Sidebar Nav */}
-        <aside className="w-full md:w-64 flex flex-row md:flex-col gap-2 shrink-0 overflow-x-auto pb-2 md:pb-0">
+        <aside className="w-full md:w-64 flex flex-row md:flex-col gap-1.5 shrink-0 overflow-x-auto pb-2 md:pb-0">
+          <div className="hidden md:block px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+            Platform Administration
+          </div>
+
+          <button
+            onClick={() => setActiveTab('OVERVIEW')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'OVERVIEW'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <TrendingUp className="w-4 h-4 text-blue-400" />
+              <span>Platform Overview</span>
+            </div>
+            <span className="w-2 h-2 rounded-full bg-emerald-500" />
+          </button>
+
+          <button
+            onClick={() => setActiveTab('USERS')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'USERS'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Users className="w-4 h-4" />
+              <span>User Management</span>
+            </div>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('HOSPITALS')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'HOSPITALS'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Building className="w-4 h-4" />
+              <span>Hospital Verification</span>
+            </div>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('DOCTORS')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'DOCTORS'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Stethoscope className="w-4 h-4 text-blue-400" />
+              <span>Doctor Verification</span>
+            </div>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('DISPUTES')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'DISPUTES'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <AlertOctagon className="w-4 h-4 text-rose-400" />
+              <span>Verification Disputes</span>
+            </div>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('FLEET')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'FLEET'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Truck className="w-4 h-4" />
+              <span>Fleet & Drivers</span>
+            </div>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('EMERGENCIES')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'EMERGENCIES'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Radio className="w-4 h-4 text-rose-500 animate-pulse" />
+              <span>Emergency Dispatch</span>
+            </div>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('DATABASE')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'DATABASE'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Database className="w-4 h-4" />
+              <span>Database & Coverage</span>
+            </div>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('SECURITY')}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'SECURITY'
+                ? 'bg-blue-600 text-white shadow-md shadow-blue-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <ShieldCheck className="w-4 h-4 text-purple-400" />
+              <span>Security & Audit Logs</span>
+            </div>
+          </button>
+
+          <div className="hidden md:block px-3 pt-3 pb-1 text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500 border-t border-slate-200 dark:border-slate-800 mt-2">
+            Operations & Tools
+          </div>
+
           <button
             onClick={() => setActiveTab('COMMAND_CENTER')}
-            className={`flex-1 md:flex-none flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'COMMAND_CENTER'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'COMMAND_CENTER'
+                ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
           >
-            <div className="flex items-center gap-3">
-              <Radio className="w-4 h-4 text-rose-300 animate-pulse" />
+            <div className="flex items-center gap-2.5">
+              <Radio className="w-4 h-4 text-rose-400" />
               <span>Command Center</span>
             </div>
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
           </button>
+
           <button
             onClick={() => setActiveTab('ANALYTICS')}
-            className={`flex-1 md:flex-none flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'ANALYTICS'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'ANALYTICS'
+                ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
           >
-            <div className="flex items-center gap-3">
-              <BarChart3 className="w-4 h-4 text-rose-300" />
-              <span>Operations Analytics</span>
+            <div className="flex items-center gap-2.5">
+              <BarChart3 className="w-4 h-4 text-rose-400" />
+              <span>Analytics & SLA</span>
             </div>
-            <span className="px-2 py-0.5 rounded-full text-3xs font-extrabold bg-rose-500/20 text-rose-400 border border-rose-500/30">
-              Audited
-            </span>
           </button>
+
           <button
             onClick={() => setActiveTab('DIRECTORY')}
-            className={`flex-1 md:flex-none flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'DIRECTORY'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'DIRECTORY'
+                ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
           >
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5">
               <MapPin className="w-4 h-4 text-emerald-400" />
               <span>Nagpur Directory</span>
             </div>
-            <span className="px-2 py-0.5 rounded-full text-3xs font-extrabold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-              Pilot
-            </span>
           </button>
+
           <button
             onClick={() => setActiveTab('ACTIVATION')}
-            className={`flex-1 md:flex-none flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'ACTIVATION'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
+            className={`flex-1 md:flex-none flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'ACTIVATION'
+                ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
           >
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5">
               <ShieldCheck className="w-4 h-4 text-rose-400" />
-              <span>Network Activation</span>
+              <span>Activation Console</span>
             </div>
-            <span className="px-2 py-0.5 rounded-full text-3xs font-extrabold bg-rose-500/20 text-rose-400 border border-rose-500/30">
-              Audited
-            </span>
           </button>
+
           <button
             onClick={() => setActiveTab('TELEMETRY')}
-            className={`flex-1 md:flex-none flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'TELEMETRY'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
+            className={`flex-1 md:flex-none flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'TELEMETRY'
+                ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
           >
             <TrendingUp className="w-4 h-4" />
-            Global Telemetry
+            <span>Telemetry Map</span>
           </button>
-          <button
-            onClick={() => setActiveTab('HOSPITALS')}
-            className={`flex-1 md:flex-none flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'HOSPITALS'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
-          >
-            <Building className="w-4 h-4" />
-            Hospital Partners
-          </button>
-          <button
-            onClick={() => setActiveTab('HOSPITAL_ADMINS')}
-            className={`flex-1 md:flex-none flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'HOSPITAL_ADMINS'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
-          >
-            <Users className="w-4 h-4" />
-            Hospital Admins
-          </button>
-          <button
-            onClick={() => setActiveTab('REGISTRATIONS')}
-            className={`flex-1 md:flex-none flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'REGISTRATIONS'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
-          >
-            <div className="flex items-center gap-3">
-              <FileText className="w-4 h-4" />
-              <span>Registrations</span>
-            </div>
-            {registrations.filter((r) => r.status === 'PENDING').length > 0 && (
-              <span className="px-2 py-0.5 rounded-full text-3xs font-extrabold bg-amber-500 text-slate-950">
-                {registrations.filter((r) => r.status === 'PENDING').length}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={() => setActiveTab('ACTIVITY_LOGS')}
-            className={`flex-1 md:flex-none flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'ACTIVITY_LOGS'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
-          >
-            <div className="flex items-center gap-3">
-              <Activity className="w-4 h-4" />
-              <span>Live Activity</span>
-            </div>
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-          </button>
+
           <button
             onClick={() => setActiveTab('SEED')}
-            className={`flex-1 md:flex-none flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'SEED'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
+            className={`flex-1 md:flex-none flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-all ${activeTab === 'SEED'
+                ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
+                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-850 border border-slate-200/60 dark:border-slate-800'
+              }`}
           >
             <Database className="w-4 h-4" />
-            Seed Data Editor
-          </button>
-          <button
-            onClick={() => setActiveTab('USERS')}
-            className={`flex-1 md:flex-none flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-semibold transition-all duration-300 ${
-              activeTab === 'USERS'
-                ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/20'
-                : 'bg-slate-950 text-slate-400 hover:bg-slate-850'
-            }`}
-          >
-            <Settings className="w-4 h-4" />
-            User Accounts
+            <span>Seed Editor</span>
           </button>
         </aside>
 
@@ -689,6 +772,54 @@ export const SuperAdminDashboard: React.FC = () => {
             </div>
           ) : (
             <>
+              {/* Phase 5: Central Platform Overview */}
+              {activeTab === 'OVERVIEW' && (
+                <OverviewSection
+                  token={authToken}
+                  onNavigateTab={(tab) => setActiveTab(tab as any)}
+                />
+              )}
+
+              {/* Phase 5: User Management & Role Administration */}
+              {activeTab === 'USERS' && (
+                <UserManagementSection token={authToken} />
+              )}
+
+              {/* Phase 5: Hospital Governance & Onboarding */}
+              {activeTab === 'HOSPITALS' && (
+                <HospitalManagementSection token={authToken} />
+              )}
+
+              {/* Doctor Credential Verification & Council Auditing */}
+              {activeTab === 'DOCTORS' && (
+                <DoctorVerificationSection token={authToken} />
+              )}
+
+              {/* Verification Dispute Resolution Tribunal */}
+              {activeTab === 'DISPUTES' && (
+                <VerificationDisputesSection token={authToken} />
+              )}
+
+              {/* Phase 5: Ambulance Fleet & Drivers */}
+              {activeTab === 'FLEET' && (
+                <FleetDriversSection token={authToken} />
+              )}
+
+              {/* Phase 5: Live Emergency Dispatch & Investigations */}
+              {activeTab === 'EMERGENCIES' && (
+                <EmergencyMonitoringSection token={authToken} />
+              )}
+
+              {/* Phase 5: Database Coverage & Sanitized Exports */}
+              {activeTab === 'DATABASE' && (
+                <DatabaseManagementSection token={authToken} />
+              )}
+
+              {/* Phase 5: Security Governance & Immutable Audit Logs */}
+              {activeTab === 'SECURITY' && (
+                <SecurityAuditSection token={authToken} />
+              )}
+
               {/* Command Center Operations Tab (Prompt 25) */}
               {activeTab === 'COMMAND_CENTER' && (
                 <CommandCenterView
@@ -720,7 +851,7 @@ export const SuperAdminDashboard: React.FC = () => {
               {activeTab === 'TELEMETRY' && (
                 <div className="space-y-6">
                   {/* Summary telemetry cards */}
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+                  <div className="grid grid-cols-2 md:grid-cols-6 gap-4">
                     <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl">
                       <span className="text-3xs font-bold text-slate-500 uppercase tracking-wider block">Active Dispatches</span>
                       <span className="text-xl font-black text-rose-500 block mt-2">{telemetry.activeCount}</span>
@@ -730,11 +861,17 @@ export const SuperAdminDashboard: React.FC = () => {
                       <span className="text-xl font-black text-slate-200 block mt-2">{telemetry.totalTrips}</span>
                     </div>
                     <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl">
-                      <span className="text-3xs font-bold text-slate-500 uppercase tracking-wider block">Online Drivers</span>
-                      <span className="text-xl font-black text-blue-500 block mt-2">{telemetry.onlineDriversCount}</span>
+                      <span className="text-3xs font-bold text-slate-500 uppercase tracking-wider block">Live GPS Ambulances</span>
+                      <span className="text-xl font-black text-emerald-400 block mt-2">
+                        {drivers.filter((d: any) => Boolean(d.isGpsConnected || (d.isAvailable && isValidCoordinate(d.currentLat, d.currentLng) && !d.isLocationStale))).length}
+                      </span>
                     </div>
                     <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl">
-                      <span className="text-3xs font-bold text-slate-500 uppercase tracking-wider block">Total Available Beds</span>
+                      <span className="text-3xs font-bold text-slate-500 uppercase tracking-wider block">Registered Fleet</span>
+                      <span className="text-xl font-black text-blue-400 block mt-2">{drivers.length}</span>
+                    </div>
+                    <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl">
+                      <span className="text-3xs font-bold text-slate-500 uppercase tracking-wider block">Available Beds</span>
                       <span className="text-xl font-black text-emerald-500 block mt-2">{telemetry.totalBeds}</span>
                     </div>
                     <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl col-span-2 md:col-span-1">
@@ -745,48 +882,64 @@ export const SuperAdminDashboard: React.FC = () => {
 
                   {/* System global Leaflet map */}
                   <div className="bg-slate-900 border border-slate-800 p-5 rounded-3xl space-y-4">
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">System-Wide Live Map</h3>
-                    <div className="h-[400px] w-full rounded-2xl overflow-hidden relative">
-                      <MapContainer center={[21.1458, 79.0882]} zoom={12} scrollWheelZoom={true}>
-                        <TileLayer
-                          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-                          url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-                        />
-                        
-                        {/* Loop hospitals with coordinate validation */}
-                        {hospitals
-                          .filter((h: any) => typeof h.lat === 'number' && typeof h.lng === 'number' && !isNaN(h.lat) && !isNaN(h.lng))
-                          .map((h: any) => (
-                            <Marker key={h.id} position={[h.lat, h.lng]} icon={hospitalIcon}>
-                              <Popup>
-                                <div className="text-slate-900 font-sans">
-                                  <h4 className="font-bold text-sm">{h.name}</h4>
-                                  <p className="text-2xs text-slate-500 mt-1">Beds: {h.availableBeds} Available</p>
-                                  {h.contactNumber && <p className="text-2xs text-blue-600 mt-0.5">📞 {h.contactNumber}</p>}
-                                </div>
-                              </Popup>
-                            </Marker>
-                          ))}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">System-Wide Live Map</h3>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          Verified healthcare facilities, active GPS emergency rigs, and registered base station fleet.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-950 text-emerald-400 border border-emerald-800 flex items-center gap-1">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                          <span>
+                            {drivers.filter((d: any) => Boolean(d.isGpsConnected || (d.isAvailable && isValidCoordinate(d.currentLat, d.currentLng) && !d.isLocationStale))).length} GPS Connected
+                          </span>
+                        </span>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+                          {drivers.length} Total Vehicles
+                        </span>
+                      </div>
+                    </div>
 
-                        {/* Loop drivers with coordinate validation */}
-                        {drivers
-                          .filter((d: any) => typeof d.currentLat === 'number' && typeof d.currentLng === 'number' && !isNaN(d.currentLat) && !isNaN(d.currentLng))
-                          .map((d: any) => (
-                            <Marker
-                              key={d.id}
-                              position={[d.currentLat, d.currentLng]}
-                              icon={d.isAvailable ? driverIconOnline : driverIconOffline}
-                            >
-                              <Popup>
-                                <div className="text-slate-900 font-sans">
-                                  <h4 className="font-bold text-sm">{d.driver?.name || 'Assigned Driver'}</h4>
-                                  <p className="text-2xs text-slate-500 mt-1">Vehicle: {d.vehicleNumber} ({d.ambulanceType ? d.ambulanceType.replace(/_/g, ' ') : 'Ambulance'})</p>
-                                  <p className="text-2xs text-slate-500 mt-0.5">Status: {d.isAvailable ? 'Online / Available' : 'Offline / In-Trip'}</p>
-                                </div>
-                              </Popup>
-                            </Marker>
-                          ))}
-                      </MapContainer>
+                    <div className="h-[440px] w-full rounded-2xl overflow-hidden relative border border-slate-800 shadow-inner">
+                      <LeafletMap
+                        hospitals={hospitals
+                          .filter((h: any) => isValidCoordinate(h.lat, h.lng))
+                          .map((h: any) => ({
+                            id: h.id,
+                            name: h.name,
+                            address: h.address,
+                            lat: h.lat,
+                            lng: h.lng,
+                            availableBeds: h.availableBeds,
+                            totalBeds: h.totalBeds,
+                            contactNumber: h.contactNumber,
+                            isLifeLinkPartner: true,
+                          }))}
+                        ambulances={drivers
+                          .filter((d: any) => isValidCoordinate(d.currentLat, d.currentLng))
+                          .map((d: any) => {
+                            const isLive = Boolean(d.isGpsConnected || (d.isAvailable && !d.isLocationStale));
+                            return {
+                              id: d.id,
+                              vehicleNumber: d.vehicleNumber,
+                              ambulanceType: d.ambulanceType,
+                              lat: d.currentLat,
+                              lng: d.currentLng,
+                              currentLat: d.currentLat,
+                              currentLng: d.currentLng,
+                              operationalStatus: d.isAvailable ? 'AVAILABLE' : 'IN_TRIP',
+                              isGpsConnected: isLive,
+                              dataFreshness: isLive ? 'LIVE' : 'UNAVAILABLE',
+                              gpsStatus: isLive ? 'LIVE_GPS_CONNECTED' : 'BASE_STATION_LOCATION',
+                              ownerName: d.driver?.name || 'District Ambulance',
+                              speedKmH: d.speedKmH || 0,
+                            };
+                          })}
+                        showLayerControls={true}
+                        className="h-full w-full"
+                      />
                     </div>
                   </div>
 
@@ -814,9 +967,8 @@ export const SuperAdminDashboard: React.FC = () => {
                               <td className="py-3.5">{r.hospital?.name}</td>
                               <td className="py-3.5">{r.driver?.name || 'Pending'}</td>
                               <td className="py-3.5">
-                                <span className={`px-2 py-0.5 rounded-full text-2xs font-semibold ${
-                                  r.status === 'COMPLETED' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-450'
-                                }`}>
+                                <span className={`px-2 py-0.5 rounded-full text-2xs font-semibold ${r.status === 'COMPLETED' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-450'
+                                  }`}>
                                   {r.status}
                                 </span>
                               </td>
@@ -833,8 +985,8 @@ export const SuperAdminDashboard: React.FC = () => {
                 </div>
               )}
 
-              {/* Hospital Management Tab */}
-              {activeTab === 'HOSPITALS' && (
+              {/* Hospital Management Tab (Legacy Partner Registration) */}
+              {activeTab === 'HOSPITAL_PARTNERS_LEGACY' && (
                 <div className="space-y-6">
                   <div className="flex justify-between items-center bg-slate-900 border border-slate-800 p-5 rounded-3xl shadow-md">
                     <div>
@@ -1150,9 +1302,8 @@ export const SuperAdminDashboard: React.FC = () => {
                               <div>
                                 <h5 className="font-bold text-xs">{d.driver?.name}</h5>
                                 <p className="text-3xs text-slate-500 mt-1">Vehicle: {d.vehicleNumber}</p>
-                                <span className={`text-[9px] font-semibold mt-1 inline-block ${
-                                  d.isAvailable ? 'text-emerald-500 animate-pulse' : 'text-slate-500'
-                                }`}>
+                                <span className={`text-[9px] font-semibold mt-1 inline-block ${d.isAvailable ? 'text-emerald-500 animate-pulse' : 'text-slate-500'
+                                  }`}>
                                   {d.isAvailable ? 'Online' : 'Offline'}
                                 </span>
                               </div>
@@ -1309,11 +1460,10 @@ export const SuperAdminDashboard: React.FC = () => {
                                     </button>
                                     <button
                                       onClick={() => handleToggleAdminStatus(admin.id, admin.isActive, admin.name)}
-                                      className={`px-3 py-1.5 rounded-lg text-3xs font-bold transition-all cursor-pointer ${
-                                        admin.isActive
+                                      className={`px-3 py-1.5 rounded-lg text-3xs font-bold transition-all cursor-pointer ${admin.isActive
                                           ? 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/20'
                                           : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/20'
-                                      }`}
+                                        }`}
                                     >
                                       {admin.isActive ? 'Soft-Deactivate' : 'Reactivate'}
                                     </button>
@@ -1345,11 +1495,10 @@ export const SuperAdminDashboard: React.FC = () => {
                         <button
                           key={filter}
                           onClick={() => setRegFilter(filter)}
-                          className={`px-3 py-1.5 rounded-xl text-3xs font-bold font-mono transition-all cursor-pointer ${
-                            regFilter === filter
+                          className={`px-3 py-1.5 rounded-xl text-3xs font-bold font-mono transition-all cursor-pointer ${regFilter === filter
                               ? 'bg-rose-600 text-white shadow-md'
                               : 'bg-slate-900 hover:bg-slate-850 text-slate-400 border border-slate-800'
-                          }`}
+                            }`}
                         >
                           {filter}
                         </button>
@@ -1383,13 +1532,12 @@ export const SuperAdminDashboard: React.FC = () => {
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div>
-                              <span className={`inline-block px-2.5 py-0.5 rounded-full text-4xs font-mono font-extrabold uppercase tracking-wider mb-1.5 ${
-                                reg.status === 'PENDING'
+                              <span className={`inline-block px-2.5 py-0.5 rounded-full text-4xs font-mono font-extrabold uppercase tracking-wider mb-1.5 ${reg.status === 'PENDING'
                                   ? 'bg-amber-500/15 text-amber-400 border border-amber-500/20'
                                   : reg.status === 'APPROVED'
-                                  ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20'
-                                  : 'bg-rose-500/15 text-rose-400 border border-rose-500/20'
-                              }`}>
+                                    ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20'
+                                    : 'bg-rose-500/15 text-rose-400 border border-rose-500/20'
+                                }`}>
                                 {reg.status}
                               </span>
                               <h3 className="text-base font-bold text-white tracking-tight">{reg.hospitalName}</h3>
@@ -1577,8 +1725,8 @@ export const SuperAdminDashboard: React.FC = () => {
                 </div>
               )}
 
-              {/* User Management Tab */}
-              {activeTab === 'USERS' && (
+              {/* User Management Tab (Legacy Direct View) */}
+              {activeTab === 'USERS_LEGACY' && (
                 <div className="space-y-6">
                   <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
                     <div>
@@ -1646,15 +1794,14 @@ export const SuperAdminDashboard: React.FC = () => {
                                   <td className="px-6 py-4 font-medium text-slate-350">{u.phone || 'N/A'}</td>
                                   <td className="px-6 py-4">
                                     <span
-                                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
-                                        u.role === 'SUPER_ADMIN'
+                                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${u.role === 'SUPER_ADMIN'
                                           ? 'bg-purple-500/10 text-purple-400 border border-purple-500/20'
                                           : u.role === 'ADMIN_HOSPITAL'
-                                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                                          : u.role === 'DRIVER'
-                                          ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20'
-                                          : 'bg-rose-500/10 text-rose-455 border border-rose-500/20'
-                                      }`}
+                                            ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                                            : u.role === 'DRIVER'
+                                              ? 'bg-blue-500/10 text-blue-400 border border-blue-500/20'
+                                              : 'bg-rose-500/10 text-rose-455 border border-rose-500/20'
+                                        }`}
                                     >
                                       {u.role}
                                     </span>

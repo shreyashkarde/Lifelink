@@ -5,12 +5,16 @@ import { X, Loader2, Map as MapIcon } from 'lucide-react';
 interface ViewOnMapProps {
   locationName?: string;
   address?: string;
+  lat?: number;
+  lng?: number;
   mapImageUrl?: string;
   className?: string;
 }
 
 export const ViewOnMap: React.FC<ViewOnMapProps> = ({
-  address = 'Boston Public Garden',
+  address = 'Sitabuldi Interchange, Nagpur, Maharashtra',
+  lat,
+  lng,
   mapImageUrl = 'https://images.unsplash.com/photo-1526778548025-fa2f459cd5ce?q=80&w=2000&auto=format&fit=crop',
   className = '',
 }) => {
@@ -30,7 +34,10 @@ export const ViewOnMap: React.FC<ViewOnMapProps> = ({
     mass: 0.8,
   };
 
-  const publicMapUrl = `https://maps.google.com/maps?q=${encodeURIComponent(address)}&t=&z=16&ie=UTF8&iwloc=&output=embed`;
+  const queryParam = typeof lat === 'number' && typeof lng === 'number'
+    ? `${lat},${lng}`
+    : encodeURIComponent(address);
+  const publicMapUrl = `https://maps.google.com/maps?q=${queryParam}&t=&z=16&ie=UTF8&iwloc=&output=embed`;
 
   return (
     <div className={`transition-colors duration-500`}>

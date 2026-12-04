@@ -674,7 +674,7 @@ test('12.2. Category Filtering: Supports ALL, HOSPITAL, CLINIC, AMBULANCE_PROVID
 });
 
 test('12.3. Accurate Result Counts: Replaces hardcoded 60 limit with full catalog metrics', async () => {
-  const res = await fetch(`${baseUrl}/api/v1/directory/unified?type=ALL&limit=100`);
+  const res = await fetch(`${baseUrl}/api/v1/directory/unified?type=ALL&limit=200`);
   assert.equal(res.status, 200);
   const json = (await res.json()) as any;
   assert.equal(json.success, true);

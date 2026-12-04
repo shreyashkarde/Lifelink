@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import prisma from '../db';
 import { authenticate, AuthRequest } from '../middleware/auth';
+import { rateLimiter } from '../middleware/rateLimiter';
 import { sendEmergencyAlertToContacts } from '../utils/smsService';
 
 const router = Router();
@@ -36,7 +37,7 @@ router.get('/', authenticate, async (req: AuthRequest, res) => {
 import { normalizeTrustedContactPhone } from '../utils/phoneUtils';
 
 // POST /api/emergency-contacts - Add a trusted emergency contact (capped strictly at 3)
-router.post('/', authenticate, async (req: AuthRequest, res) => {
+router.post('/', rateLimiter(15, 60 * 1000), authenticate, async (req: AuthRequest, res) => {
   if (!req.user) {
     return res.status(401).json({ message: 'Unauthorized' });
   }

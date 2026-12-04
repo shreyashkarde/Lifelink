@@ -1,12 +1,9 @@
+import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
-import dotenv from 'dotenv';
 import path from 'path';
-import prisma from './db';
-
-// Load env variables
-dotenv.config();
+import prisma, { getDatabaseModeInfo } from './db';
 
 // Route imports
 import authRoutes from './routes/auth';
@@ -31,12 +28,15 @@ import tripShareRoutes from './routes/tripShare';
 import analyticsRoutes from './routes/analytics';
 import directoryRoutes from './routes/directory';
 import onboardingRoutes from './routes/onboarding';
+import routingRoutes from './routes/routing';
+import doctorPortalRoutes from './routes/doctorPortal';
 
 import { validateEnvironment } from './config/envValidator';
 import { correlationIdMiddleware, CorrelatedRequest } from './middleware/correlationId';
 import { idempotencyMiddleware } from './middleware/idempotency';
 import { logger } from './utils/logger';
 import { metrics } from './utils/metrics';
+import { sanitizeForLogging } from './utils/privacyRedactor';
 
 const app = express();
 
@@ -109,7 +109,7 @@ import { authenticate } from './middleware/auth';
 app.get(['/uploads/:filename', '/uploads/*'], authenticate as any, handleSecureDocumentDownload as any);
 app.get(['/api/v1/documents/:filename', '/api/v1/documents/*'], authenticate as any, handleSecureDocumentDownload as any);
 
-// Structured Request Logging & Operational Metrics Collection
+// Structured Request Logging & Operational Metrics Collection (with PII & credential scrubbing)
 app.use((req: CorrelatedRequest, res: Response, next: NextFunction) => {
   const start = Date.now();
   res.on('finish', () => {
@@ -117,12 +117,13 @@ app.use((req: CorrelatedRequest, res: Response, next: NextFunction) => {
     metrics.recordHttpRequest(req.method, req.route?.path || req.path, res.statusCode, duration);
 
     const outcome = res.statusCode >= 500 ? 'FAILURE' : res.statusCode >= 400 ? 'DEGRADED' : 'SUCCESS';
-    logger.logOperation('HTTP_REQUEST', `${req.method} ${req.originalUrl} [${res.statusCode}]`, outcome, {
+    const sanitizedUrl = sanitizeForLogging(req.originalUrl);
+    logger.logOperation('HTTP_REQUEST', `${req.method} ${sanitizedUrl} [${res.statusCode}]`, outcome, {
       correlationId: req.correlationId,
       durationMs: duration,
       metadata: {
         method: req.method,
-        path: req.originalUrl,
+        path: sanitizedUrl,
         statusCode: res.statusCode,
       },
     });
@@ -132,11 +133,14 @@ app.use((req: CorrelatedRequest, res: Response, next: NextFunction) => {
 
 // Process Health Endpoint (Process Liveness)
 const healthHandler = (_req: Request, res: Response) => {
+  const dbMode = getDatabaseModeInfo();
   res.status(200).json({
     status: 'ok',
     service: 'LifeLink Backend API',
     version: '2.0.0',
     environment: process.env.NODE_ENV || 'development',
+    databaseMode: dbMode.mode,
+    persistentMultiDevice: dbMode.persistentMultiDevice,
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.floor(process.uptime()),
   });
@@ -148,8 +152,33 @@ app.get(['/api/v1/health', '/api/health', '/health'], healthHandler);
 // Database Readiness Endpoint (Infrastructure Readiness)
 const readinessHandler = async (_req: Request, res: Response) => {
   const startTime = Date.now();
+  const dbMode = getDatabaseModeInfo();
+  const isProd = process.env.NODE_ENV === 'production';
+  const requirePersistent = process.env.REQUIRE_PERSISTENT_DB === 'true';
+
+  if (
+    (isProd || requirePersistent) &&
+    (process.env.USE_IN_MEMORY_DB === 'true' || !process.env.DATABASE_URL)
+  ) {
+    return res.status(503).json({
+      status: 'degraded',
+      code: 'DATABASE_CONFIGURATION_INVALID',
+      service: 'LifeLink Backend API',
+      database: {
+        status: 'unavailable',
+        type: dbMode.databaseType,
+        mode: dbMode.mode,
+        persistentMultiDevice: true,
+        demoAccountsSeeded: false,
+        fallbackActive: false,
+        message: 'Persistent PostgreSQL DATABASE_URL is required; in-memory fallback is disabled.',
+      },
+      timestamp: new Date().toISOString(),
+    });
+  }
+
   try {
-    // 3-second timeout promise race for PostgreSQL readiness check
+    // 3-second timeout promise race for database readiness check
     const queryPromise = prisma.$queryRaw`SELECT 1`;
     const timeoutPromise = new Promise((_, reject) =>
       setTimeout(() => reject(new Error('Database query timed out after 3000ms')), 3000)
@@ -163,19 +192,29 @@ const readinessHandler = async (_req: Request, res: Response) => {
       service: 'LifeLink Backend API',
       database: {
         status: 'connected',
-        type: 'PostgreSQL',
+        type: dbMode.databaseType,
+        mode: dbMode.mode,
+        persistentMultiDevice: dbMode.persistentMultiDevice,
+        demoAccountsSeeded: dbMode.demoAccountsSeeded,
+        fallbackActive: dbMode.fallbackActive,
         latencyMs,
       },
       timestamp: new Date().toISOString(),
     });
-  } catch (err: any) {
+  } catch (_err: any) {
     // Fail closed with HTTP 503 without leaking connection strings, secrets, or internal stack traces
     return res.status(503).json({
       status: 'degraded',
+      code: 'DATABASE_UNAVAILABLE',
       service: 'LifeLink Backend API',
       database: {
         status: 'unavailable',
-        message: 'Database connection offline or unreachable. Please verify database connection settings and PostgreSQL service.',
+        type: dbMode.databaseType,
+        mode: dbMode.mode,
+        persistentMultiDevice: dbMode.persistentMultiDevice,
+        demoAccountsSeeded: dbMode.demoAccountsSeeded,
+        fallbackActive: false,
+        message: 'Database connection offline or unreachable. Refusing silent in-memory fallback.',
       },
       timestamp: new Date().toISOString(),
     });
@@ -213,6 +252,8 @@ registerRoute('emergency-trip-share', tripShareRoutes);
 registerRoute('analytics', analyticsRoutes);
 registerRoute('directory', directoryRoutes);
 registerRoute('onboarding', onboardingRoutes);
+registerRoute('routing', routingRoutes);
+registerRoute('doctor', doctorPortalRoutes);
 
 // 404 Handler
 app.use((req: Request, res: Response) => {
@@ -222,21 +263,22 @@ app.use((req: Request, res: Response) => {
   });
 });
 
-// Centralized Error Handling Middleware (Sanitizes stack traces and internal errors)
-import { sanitizeForLogging } from './utils/privacyRedactor';
-
+// Centralized Error Handling Middleware (Sanitizes stack traces, masks PII, and returns correlation ID)
 app.use((err: any, req: Request, res: Response, _next: NextFunction) => {
   const statusCode = err.status || err.statusCode || 500;
   const isProd = process.env.NODE_ENV === 'production';
+  const correlationId = (req as CorrelatedRequest).correlationId;
 
   if (!isProd && process.env.NODE_ENV !== 'test') {
-    console.error(`[Unhandled Error] ${req.method} ${req.originalUrl}:`, sanitizeForLogging(err.message || err));
+    console.error(`[Unhandled Error] ${req.method} ${sanitizeForLogging(req.originalUrl)}:`, sanitizeForLogging(err.message || err));
   }
 
   res.status(statusCode).json({
     status: 'error',
+    code: err.code || (statusCode === 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR'),
     message: isProd && statusCode === 500 ? 'An unexpected internal error occurred.' : sanitizeForLogging(err.message || 'Internal server error'),
-    ...(isProd ? {} : { stack: err.stack }),
+    correlationId,
+    ...(isProd ? {} : { stack: sanitizeForLogging(err.stack) }),
   });
 });
 

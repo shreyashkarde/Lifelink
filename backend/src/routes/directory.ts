@@ -5,18 +5,54 @@ import { authenticate, authorize } from '../middleware/auth';
 import {
   validateFacilityBatch,
   validateAmbulanceBatch,
+  validateDoctorBatch,
   executeFacilityImport,
   executeAmbulanceImport,
   calculateHaversineDistanceKm,
 } from '../services/directoryPipelineService';
+import {
+  computeDistrictAnalytics,
+  convertDhsRowToFacilityCandidate,
+  convertMmcRowToDoctorCandidate,
+  convertPmjayRowToFacilityCandidate,
+  executeDoctorImport,
+  exportFacilitiesToCsv,
+  parseCsvText,
+  resolveNagpurTaluka,
+  retryImportLogById,
+  runFullNagpurDistrictIngestion,
+} from '../services/nagpurIngestionEngine';
 import { logAdminActivity } from '../utils/activityLogger';
 import { formatServiceType, formatFacilityCategory } from '../utils/directoryLabels';
+import {
+  computeSearchRelevanceScore,
+  normalizeHospitalSearchQuery,
+  searchGlobalHealthcareCatalog,
+} from '../services/hospitalSearchService';
 
 const router = Router();
 
 // =============================================================================
 // PUBLIC & CITIZEN DIRECTORY DISCOVERY ENDPOINTS
 // =============================================================================
+
+/**
+ * GET /api/v1/directory/search?q=...&limit=6
+ * Unified Global Search across Hospitals, Clinics, PHCs, and Doctors
+ */
+router.get('/search', async (req: Request, res: Response) => {
+  try {
+    const rawQuery = String(req.query.q || req.query.search || '');
+    const limit = Math.min(20, Math.max(1, parseInt(String(req.query.limit || '6'), 10) || 6));
+    const results = await searchGlobalHealthcareCatalog(rawQuery, limit);
+    return res.status(200).json({
+      success: true,
+      ...results,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Global directory search failed' });
+  }
+});
 
 /**
  * GET /api/v1/directory/hospitals
@@ -30,11 +66,14 @@ router.get('/hospitals', async (req: Request, res: Response) => {
       recordType,
       recordStatus,
       ownership,
+      specialty,
+      emergencyOnly,
+      withCoordinatesOnly,
       locality,
       tehsil,
       coverageGroup,
       dataConfidence,
-      city = 'Nagpur',
+      city,
       district = 'Nagpur',
       lat,
       lng,
@@ -45,19 +84,56 @@ router.get('/hospitals', async (req: Request, res: Response) => {
     } = req.query;
 
     const pageNum = Math.max(1, parseInt(String(page)) || 1);
-    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit)) || 50));
+    const limitNum = Math.min(250, Math.max(1, parseInt(String(limit)) || 50));
     const skip = (pageNum - 1) * limitNum;
 
-    // Fetch matching facilities
+    const PHC_CHC_FILTER_TYPES = [
+      'PRIMARY_HEALTH_CENTRE',
+      'COMMUNITY_HEALTH_CENTRE',
+      'SUB_CENTRE',
+      'AYUSHMAN_AROGYA_MANDIR',
+      'RURAL_HOSPITAL',
+      'DISPENSARY',
+    ];
+    const DIAGNOSTIC_FILTER_TYPES = [
+      'DIAGNOSTIC_LAB',
+      'IMAGING_CENTRE',
+      'BLOOD_BANK',
+      'DIALYSIS_CENTRE',
+      'PHYSIOTHERAPY_CENTRE',
+      'REHABILITATION_CENTRE',
+    ];
+    const CLINIC_FILTER_TYPES = ['CLINIC', 'DAYCARE_CLINIC', 'INSTITUTIONAL_HEALTH_CENTRE', 'DENTAL_CLINIC', 'DISPENSARY'];
+
+    let resolvedFacilityTypeWhere: any = undefined;
+    if (facilityType && String(facilityType).toUpperCase() !== 'ALL') {
+      const upperFt = String(facilityType).toUpperCase();
+      if (upperFt === 'PHC_CHC' || upperFt === 'PHC') {
+        resolvedFacilityTypeWhere = { in: PHC_CHC_FILTER_TYPES };
+      } else if (upperFt === 'DIAGNOSTIC') {
+        resolvedFacilityTypeWhere = { in: DIAGNOSTIC_FILTER_TYPES };
+      } else if (upperFt === 'DENTAL_PHYSIO') {
+        resolvedFacilityTypeWhere = { in: ['DENTAL_CLINIC', 'PHYSIOTHERAPY_CENTRE'] };
+      } else if (upperFt === 'CLINIC') {
+        resolvedFacilityTypeWhere = { in: CLINIC_FILTER_TYPES };
+      } else {
+        resolvedFacilityTypeWhere = upperFt;
+      }
+    }
+
+    // Fetch matching facilities across entire Nagpur District (unless city explicitly narrowed)
     let facilities = await prisma.directoryFacility.findMany({
       where: {
-        city: String(city),
-        district: String(district),
+        ...(city && String(city).toUpperCase() !== 'ALL' ? { city: String(city) } : {}),
+        ...(district && String(district).toUpperCase() !== 'ALL' ? { district: String(district) } : {}),
         isDuplicate: false, // Exclude marked duplicate entries from public view
-        ...(facilityType ? { facilityType: String(facilityType) } : {}),
+        ...(resolvedFacilityTypeWhere ? { facilityType: resolvedFacilityTypeWhere } : {}),
         ...(recordType ? { recordType: String(recordType) } : {}),
         ...(recordStatus ? { recordStatus: String(recordStatus) } : {}),
         ...(ownership ? { ownership: String(ownership) } : {}),
+        ...(specialty ? { specialty: String(specialty) } : {}),
+        ...(emergencyOnly === 'true' ? { emergencyServicesClaimed: true } : {}),
+        ...(withCoordinatesOnly === 'true' ? { isGeocoded: true } : {}),
         ...(locality ? { locality: String(locality) } : {}),
         ...(tehsil ? { tehsil: String(tehsil) } : {}),
         ...(coverageGroup ? { coverageGroup: String(coverageGroup) } : {}),
@@ -364,7 +440,7 @@ router.get('/ambulances', async (req: Request, res: Response) => {
       tehsil,
       coverageGroup,
       dataConfidence,
-      city = 'Nagpur',
+      city,
       district = 'Nagpur',
       lat,
       lng,
@@ -374,13 +450,13 @@ router.get('/ambulances', async (req: Request, res: Response) => {
     } = req.query;
 
     const pageNum = Math.max(1, parseInt(String(page)) || 1);
-    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit)) || 50));
+    const limitNum = Math.min(250, Math.max(1, parseInt(String(limit)) || 50));
     const skip = (pageNum - 1) * limitNum;
 
     const services = await prisma.directoryAmbulanceService.findMany({
       where: {
-        city: String(city),
-        district: String(district),
+        ...(city && String(city).toUpperCase() !== 'ALL' ? { city: String(city) } : {}),
+        ...(district && String(district).toUpperCase() !== 'ALL' ? { district: String(district) } : {}),
         isDuplicate: false,
         ...(operatorType ? { operatorType: String(operatorType) } : {}),
         ...(recordType ? { recordType: String(recordType) } : {}),
@@ -457,14 +533,19 @@ router.get('/ambulances', async (req: Request, res: Response) => {
 router.get('/unified', async (req: Request, res: Response) => {
   try {
     const {
-      type = 'ALL', // 'ALL' | 'HOSPITAL' | 'CLINIC' | 'AMBULANCE_PROVIDER' | 'OFFICIAL_EMERGENCY_HELPLINE' | 'HELPLINE'
+      type = 'ALL', // 'ALL' | 'HOSPITAL' | 'CLINIC' | 'PHC_CHC' | 'DIAGNOSTIC' | 'DENTAL_PHYSIO' | 'NURSING_HOME' | 'AMBULANCE_PROVIDER' | 'OFFICIAL_EMERGENCY_HELPLINE' | 'HELPLINE'
       category,     // alias for type
       search,
+      ownership,
+      specialty,
+      facilityType,
+      emergencyOnly,
+      withCoordinatesOnly,
       locality,
       tehsil,
       coverageGroup,
       dataConfidence,
-      city = 'Nagpur',
+      city,
       district = 'Nagpur',
       lat,
       lng,
@@ -475,7 +556,7 @@ router.get('/unified', async (req: Request, res: Response) => {
 
     const requestedCategory = String(category || type || 'ALL').toUpperCase();
     const pageNum = Math.max(1, parseInt(String(page)) || 1);
-    const limitNum = Math.min(200, Math.max(1, parseInt(String(limit)) || 100));
+    const limitNum = Math.min(250, Math.max(1, parseInt(String(limit)) || 100));
     const skip = (pageNum - 1) * limitNum;
 
     const parsedUserLat = lat ? parseFloat(String(lat)) : null;
@@ -484,29 +565,66 @@ router.get('/unified', async (req: Request, res: Response) => {
 
     let items: any[] = [];
 
-    // Facility types classified as clinics vs hospitals
-    const CLINIC_FACILITY_TYPES = ['DAYCARE_CLINIC', 'INSTITUTIONAL_HEALTH_CENTRE', 'PRIMARY_HEALTH_CENTRE', 'COMMUNITY_HEALTH_CENTRE'];
+    const NON_ACUTE_FACILITY_TYPES = [
+      'CLINIC',
+      'DAYCARE_CLINIC',
+      'INSTITUTIONAL_HEALTH_CENTRE',
+      'PRIMARY_HEALTH_CENTRE',
+      'COMMUNITY_HEALTH_CENTRE',
+      'SUB_CENTRE',
+      'AYUSHMAN_AROGYA_MANDIR',
+      'DISPENSARY',
+      'DENTAL_CLINIC',
+      'DIAGNOSTIC_LAB',
+      'IMAGING_CENTRE',
+      'BLOOD_BANK',
+      'DIALYSIS_CENTRE',
+      'PHYSIOTHERAPY_CENTRE',
+      'REHABILITATION_CENTRE',
+    ];
+    const PHC_CHC_TYPES = ['PRIMARY_HEALTH_CENTRE', 'COMMUNITY_HEALTH_CENTRE', 'SUB_CENTRE', 'AYUSHMAN_AROGYA_MANDIR', 'DISPENSARY'];
+    const DIAGNOSTIC_TYPES = ['DIAGNOSTIC_LAB', 'IMAGING_CENTRE', 'BLOOD_BANK', 'DIALYSIS_CENTRE', 'PHYSIOTHERAPY_CENTRE', 'REHABILITATION_CENTRE'];
+    const DENTAL_PHYSIO_TYPES = ['DENTAL_CLINIC', 'PHYSIOTHERAPY_CENTRE'];
 
     // 1. Fetch facilities if requested
-    const shouldFetchFacilities = ['ALL', 'HOSPITAL', 'CLINIC'].includes(requestedCategory);
+    const shouldFetchFacilities = [
+      'ALL',
+      'HOSPITAL',
+      'CLINIC',
+      'PHC_CHC',
+      'DIAGNOSTIC',
+      'DENTAL_PHYSIO',
+      'NURSING_HOME',
+    ].includes(requestedCategory);
     if (shouldFetchFacilities) {
       const facilities = await prisma.directoryFacility.findMany({
         where: {
-          city: String(city),
-          district: String(district),
+          ...(city && String(city).toUpperCase() !== 'ALL' ? { city: String(city) } : {}),
+          ...(district && String(district).toUpperCase() !== 'ALL' ? { district: String(district) } : {}),
           isDuplicate: false,
+          ...(facilityType ? { facilityType: String(facilityType) } : {}),
+          ...(ownership && ownership !== 'ALL' ? { ownership: String(ownership) } : {}),
+          ...(specialty ? { specialty: String(specialty) } : {}),
+          ...(emergencyOnly === 'true' ? { emergencyServicesClaimed: true } : {}),
+          ...(withCoordinatesOnly === 'true' ? { isGeocoded: true } : {}),
           ...(locality ? { locality: String(locality) } : {}),
-          ...(tehsil ? { tehsil: String(tehsil) } : {}),
+          ...(tehsil && tehsil !== 'ALL' ? { tehsil: String(tehsil) } : {}),
           ...(coverageGroup && coverageGroup !== 'ALL' ? { coverageGroup: String(coverageGroup) } : {}),
           ...(dataConfidence ? { dataConfidence: String(dataConfidence) } : {}),
           ...(search ? { search: String(search) } : {}),
         },
       });
 
+      const CLINIC_TYPES = ['CLINIC', 'DAYCARE_CLINIC', 'INSTITUTIONAL_HEALTH_CENTRE', 'DISPENSARY', 'DENTAL_CLINIC'];
+
       for (const f of facilities) {
-        const isClinic = CLINIC_FACILITY_TYPES.includes(f.facilityType);
-        if (requestedCategory === 'CLINIC' && !isClinic) continue;
-        if (requestedCategory === 'HOSPITAL' && isClinic) continue;
+        const isNonAcute = NON_ACUTE_FACILITY_TYPES.includes(f.facilityType);
+        if (requestedCategory === 'CLINIC' && !CLINIC_TYPES.includes(f.facilityType)) continue;
+        if (requestedCategory === 'HOSPITAL' && isNonAcute) continue;
+        if (requestedCategory === 'PHC_CHC' && !PHC_CHC_TYPES.includes(f.facilityType)) continue;
+        if (requestedCategory === 'DIAGNOSTIC' && !DIAGNOSTIC_TYPES.includes(f.facilityType)) continue;
+        if (requestedCategory === 'DENTAL_PHYSIO' && !DENTAL_PHYSIO_TYPES.includes(f.facilityType)) continue;
+        if (requestedCategory === 'NURSING_HOME' && f.facilityType !== 'NURSING_HOME') continue;
 
         let distanceKm: number | null = null;
         if (parsedUserLat !== null && parsedUserLng !== null && f.lat && f.lng) {
@@ -575,8 +693,8 @@ router.get('/unified', async (req: Request, res: Response) => {
     if (shouldFetchAmbulance) {
       const ambulances = await prisma.directoryAmbulanceService.findMany({
         where: {
-          city: String(city),
-          district: String(district),
+          ...(city && String(city).toUpperCase() !== 'ALL' ? { city: String(city) } : {}),
+          ...(district && String(district).toUpperCase() !== 'ALL' ? { district: String(district) } : {}),
           isDuplicate: false,
           ...(isHelplineOnly
             ? { recordType: 'OFFICIAL_EMERGENCY_HELPLINE' }
@@ -584,7 +702,7 @@ router.get('/unified', async (req: Request, res: Response) => {
             ? { recordType: 'AMBULANCE_PROVIDER' }
             : {}),
           ...(locality ? { locality: String(locality) } : {}),
-          ...(tehsil ? { tehsil: String(tehsil) } : {}),
+          ...(tehsil && tehsil !== 'ALL' ? { tehsil: String(tehsil) } : {}),
           ...(coverageGroup && coverageGroup !== 'ALL' ? { coverageGroup: String(coverageGroup) } : {}),
           ...(dataConfidence ? { dataConfidence: String(dataConfidence) } : {}),
           ...(search ? { search: String(search) } : {}),
@@ -606,6 +724,7 @@ router.get('/unified', async (req: Request, res: Response) => {
       };
 
       for (const a of ambulances) {
+        if (withCoordinatesOnly === 'true' && (a.lat === null || a.lng === null)) continue;
         let distanceKm: number | null = null;
         if (parsedUserLat !== null && parsedUserLng !== null && a.lat && a.lng) {
           distanceKm = Math.round(calculateHaversineDistanceKm(parsedUserLat, parsedUserLng, a.lat, a.lng) * 10) / 10;
@@ -673,8 +792,21 @@ router.get('/unified', async (req: Request, res: Response) => {
       }
     }
 
-    // Sort by proximity if user provided coordinates, else by name
-    if (parsedUserLat !== null && parsedUserLng !== null) {
+    const cleanSearch = normalizeHospitalSearchQuery(search ? String(search) : undefined);
+
+    // Relevance sort first if text search active, then proximity if coordinates provided, else name
+    if (cleanSearch) {
+      items.sort((a, b) => {
+        const diff = computeSearchRelevanceScore(b, cleanSearch) - computeSearchRelevanceScore(a, cleanSearch);
+        if (diff !== 0) return diff;
+        if (parsedUserLat !== null && parsedUserLng !== null) {
+          if (a.distanceKm === null) return 1;
+          if (b.distanceKm === null) return -1;
+          return a.distanceKm - b.distanceKm;
+        }
+        return a.name.localeCompare(b.name);
+      });
+    } else if (parsedUserLat !== null && parsedUserLng !== null) {
       items = items
         .filter((i) => i.distanceKm === null || i.distanceKm <= parsedRadius)
         .sort((a, b) => {
@@ -688,6 +820,8 @@ router.get('/unified', async (req: Request, res: Response) => {
 
     const total = items.length;
     const paged = items.slice(skip, skip + limitNum);
+    const totalCatalogFacilities = await prisma.directoryFacility.count();
+    const totalCatalogAmbulances = await prisma.directoryAmbulanceService.count();
 
     return res.status(200).json({
       success: true,
@@ -699,8 +833,8 @@ router.get('/unified', async (req: Request, res: Response) => {
         limit: limitNum,
         totalPages: Math.ceil(total / limitNum) || 1,
         userLocationProvided: parsedUserLat !== null && parsedUserLng !== null,
-        totalCatalogRecords: 85, // 57 facilities + 28 ambulance services
-        nagpurPilotZone: 'Nagpur District, Maharashtra',
+        totalCatalogRecords: totalCatalogFacilities + totalCatalogAmbulances,
+        nagpurPilotZone: 'Nagpur District, Maharashtra (All 14 Talukas)',
       },
     });
   } catch (err: any) {
@@ -751,18 +885,28 @@ router.post('/feedback', async (req: Request, res: Response) => {
 // =============================================================================
 
 /**
+ * GET /api/v1/directory/taluka-coverage
+ * Live 14-taluka Nagpur district completeness analytics
+ */
+router.get('/taluka-coverage', async (_req: Request, res: Response) => {
+  try {
+    const analytics = await computeDistrictAnalytics();
+    return res.status(200).json({ success: true, ...analytics });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'Failed to compute taluka coverage' });
+  }
+});
+
+/**
  * GET /api/v1/directory/admin/summary
  * Super-Admin metrics and directory coverage statistics
  */
 router.get('/admin/summary', authenticate as any, authorize([Role.SUPER_ADMIN]) as any, async (_req: Request, res: Response) => {
   try {
-    const totalFacilities = await prisma.directoryFacility.count();
-    const verifiedFacilities = await prisma.directoryFacility.count({ where: { verificationStatus: 'VERIFIED' } });
+    const analytics = await computeDistrictAnalytics();
     const linkedFacilities = await prisma.directoryFacility.count({ where: { linkStatus: 'LINKED_PARTNER' } });
-    const totalAmbulances = await prisma.directoryAmbulanceService.count();
     const openIssues = await prisma.directoryReviewIssue.count({ where: { status: 'OPEN' } });
 
-    // Category breakdown
     const allFacilities = await prisma.directoryFacility.findMany();
     const categoryCounts: Record<string, number> = {};
     let withCoords = 0;
@@ -771,7 +915,7 @@ router.get('/admin/summary', authenticate as any, authorize([Role.SUPER_ADMIN]) 
     for (const f of allFacilities) {
       categoryCounts[f.facilityType] = (categoryCounts[f.facilityType] || 0) + 1;
       if (f.lat !== null && f.lng !== null) withCoords++;
-      if (f.city !== 'Nagpur' || f.locality?.toUpperCase().includes('KAMPTEE') || f.locality?.toUpperCase().includes('HINGNA')) {
+      if ((f.tehsil && f.tehsil !== 'Nagpur Urban') || f.coverageGroup === 'NAGPUR_DISTRICT') {
         districtCount++;
       }
     }
@@ -779,15 +923,14 @@ router.get('/admin/summary', authenticate as any, authorize([Role.SUPER_ADMIN]) 
     return res.status(200).json({
       success: true,
       summary: {
-        totalFacilities,
-        verifiedFacilities,
+        ...analytics,
+        verifiedFacilities: analytics.verifiedRecords,
         linkedFacilities,
-        unlinkedFacilities: totalFacilities - linkedFacilities,
+        unlinkedFacilities: analytics.totalFacilities - linkedFacilities,
         withCoordinates: withCoords,
-        missingCoordinates: totalFacilities - withCoords,
         districtFacilities: districtCount,
-        cityFacilities: totalFacilities - districtCount,
-        totalAmbulanceServices: totalAmbulances,
+        cityFacilities: analytics.totalFacilities - districtCount,
+        totalAmbulanceServices: analytics.totalAmbulanceProviders,
         openReviewIssues: openIssues,
         categoryBreakdown: categoryCounts,
       },
@@ -815,6 +958,9 @@ router.post(
 
       if (entityType === 'AMBULANCE') {
         const preview = await validateAmbulanceBatch(records);
+        return res.status(200).json({ success: true, preview });
+      } else if (entityType === 'DOCTOR') {
+        const preview = await validateDoctorBatch(records);
         return res.status(200).json({ success: true, preview });
       } else {
         const preview = await validateFacilityBatch(records);
@@ -862,6 +1008,26 @@ router.post(
         return res.status(201).json({
           success: true,
           message: `Successfully imported ${outcome.inserted} ambulance services (${outcome.updated} updated)`,
+          outcome,
+        });
+      } else if (entityType === 'DOCTOR') {
+        const validation = await validateDoctorBatch(records);
+        if (validation.errorCount > 0) {
+          return res.status(400).json({
+            status: 'fail',
+            message: `Batch contains ${validation.errorCount} invalid records. Please fix validation errors before importing.`,
+            issues: validation.issues,
+          });
+        }
+        const outcome = await executeDoctorImport(validation.validRecords, actorId);
+        await logAdminActivity(actorId, 'DIRECTORY_DOCTOR_IMPORT', {
+          outcome,
+          count: validation.validRecords.length,
+        });
+
+        return res.status(201).json({
+          success: true,
+          message: `Successfully imported ${outcome.inserted} doctors (${outcome.updated} updated)`,
           outcome,
         });
       } else {
@@ -986,16 +1152,26 @@ router.post(
 
 /**
  * GET /api/v1/directory/admin/review-issues
- * Retrieve open review issues
+ * Retrieve review issues with status and issueType filtering
  */
 router.get(
   '/admin/review-issues',
   authenticate as any,
   authorize([Role.SUPER_ADMIN]) as any,
-  async (_req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     try {
+      const statusParam = String(req.query.status || 'OPEN').toUpperCase();
+      const issueTypeParam = req.query.issueType ? String(req.query.issueType).toUpperCase() : undefined;
+      const whereClause: any = {};
+      if (statusParam !== 'ALL') {
+        whereClause.status = statusParam;
+      }
+      if (issueTypeParam && issueTypeParam !== 'ALL') {
+        whereClause.issueType = issueTypeParam;
+      }
+
       const issues = await prisma.directoryReviewIssue.findMany({
-        where: { status: 'OPEN' },
+        where: whereClause,
       });
       return res.status(200).json({ success: true, count: issues.length, data: issues });
     } catch (err: any) {
@@ -1028,6 +1204,34 @@ router.put(
       return res.status(200).json({ success: true, message: 'Issue resolved successfully', data: updated });
     } catch (err: any) {
       return res.status(500).json({ status: 'error', message: err?.message || 'Failed to resolve review issue' });
+    }
+  }
+);
+
+/**
+ * PUT /api/v1/directory/admin/review-issues/:id/ignore
+ * Dismiss/Ignore a review issue
+ */
+router.put(
+  '/admin/review-issues/:id/ignore',
+  authenticate as any,
+  authorize([Role.SUPER_ADMIN]) as any,
+  async (req: Request, res: Response) => {
+    try {
+      const { ignoreReason } = req.body || {};
+      const updated = await prisma.directoryReviewIssue.update({
+        where: { id: req.params.id },
+        data: {
+          status: 'IGNORED',
+          resolvedBy: (req as any).user?.id || 'super-admin',
+          resolvedAt: new Date(),
+          description: ignoreReason ? `IGNORED: ${ignoreReason}` : undefined,
+        },
+      });
+
+      return res.status(200).json({ success: true, message: 'Issue ignored successfully', data: updated });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'error', message: err?.message || 'Failed to ignore review issue' });
     }
   }
 );
@@ -1337,6 +1541,258 @@ router.post(
       });
     } catch (err: any) {
       return res.status(500).json({ status: 'error', message: err?.message || 'Failed to dispatch onboarding invitation' });
+    }
+  }
+);
+
+/**
+ * POST /api/v1/directory/admin/sources/sync
+ * Trigger live multi-source Nagpur District healthcare ingestion & deduplication
+ */
+router.post(
+  '/admin/sources/sync',
+  authenticate as any,
+  authorize([Role.SUPER_ADMIN]) as any,
+  async (req: Request, res: Response) => {
+    try {
+      const { includeOverpass = true, includeGovPortals = true } = req.body || {};
+      const report = await runFullNagpurDistrictIngestion({
+        actorId: (req as any).user?.id || 'super-admin',
+        includeOverpass: Boolean(includeOverpass),
+        includeGovPortals: Boolean(includeGovPortals),
+      });
+      await logAdminActivity((req as any).user!.id, 'NAGPUR_DISTRICT_INGESTION_SYNC', {
+        durationMs: report.totalDurationMs,
+        totalFacilities: report.analytics.totalFacilities,
+      });
+      return res.status(200).json({ success: true, report });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'error', message: err?.message || 'Multi-source sync failed' });
+    }
+  }
+);
+
+router.get(
+  '/admin/sources',
+  authenticate as any,
+  authorize([Role.SUPER_ADMIN]) as any,
+  async (_req: Request, res: Response) => {
+    try {
+      const sources = await prisma.dataSource.findMany({ orderBy: { sourceName: 'asc' } });
+      return res.status(200).json({ success: true, count: sources.length, data: sources });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'error', message: err?.message || 'Failed to fetch data sources' });
+    }
+  }
+);
+
+router.get(
+  '/admin/import-logs',
+  authenticate as any,
+  authorize([Role.SUPER_ADMIN]) as any,
+  async (_req: Request, res: Response) => {
+    try {
+      const logs = await prisma.directoryImportLog.findMany({
+        include: { source: true },
+        orderBy: { importStartedAt: 'desc' },
+        take: 100,
+      });
+      return res.status(200).json({ success: true, count: logs.length, data: logs });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'error', message: err?.message || 'Failed to fetch import logs' });
+    }
+  }
+);
+
+router.post(
+  '/admin/import-logs/:id/retry',
+  authenticate as any,
+  authorize([Role.SUPER_ADMIN]) as any,
+  async (req: Request, res: Response) => {
+    try {
+      const log = await retryImportLogById(req.params.id, (req as any).user?.id || 'super-admin');
+      return res.status(200).json({ success: true, log });
+    } catch (err: any) {
+      return res.status(500).json({ status: 'error', message: err?.message || 'Failed to retry import log' });
+    }
+  }
+);
+
+/**
+ * POST /api/v1/directory/admin/import/parse-file
+ * Parse CSV or JSON text into validated preview records cleanly before execution,
+ * with automatic source schema detection (PMJAY, DHS Maharashtra, GeoJSON, MMC, Standard CSV/JSON).
+ */
+router.post(
+  '/admin/import/parse-file',
+  authenticate as any,
+  authorize([Role.SUPER_ADMIN]) as any,
+  async (req: Request, res: Response) => {
+    try {
+      const { format = 'json', content, entityType = 'FACILITY' } = req.body || {};
+      if (!content || typeof content !== 'string') {
+        return res.status(400).json({ status: 'fail', message: 'content string is required' });
+      }
+
+      let rawRows: any[] = [];
+      let detectedSchema = 'STANDARD_LIFELINK_CATALOG';
+
+      if (String(format).toLowerCase() === 'csv') {
+        rawRows = parseCsvText(content);
+      } else {
+        const parsed = JSON.parse(content);
+        if (parsed && parsed.type === 'FeatureCollection' && Array.isArray(parsed.features)) {
+          detectedSchema = 'GEOJSON_FEATURE_COLLECTION';
+          rawRows = parsed.features.map((f: any) => {
+            const coords = f.geometry?.coordinates; // GeoJSON format: [lng, lat]
+            return {
+              name: f.properties?.name || f.properties?.['name:en'] || 'Health Facility',
+              facilityType: f.properties?.amenity || f.properties?.healthcare || 'CLINIC',
+              ownership: f.properties?.operator?.toLowerCase().includes('gov') ? 'GOVERNMENT_STATE' : 'PRIVATE',
+              address: f.properties?.['addr:full'] || f.properties?.['addr:street'] || 'Nagpur District, Maharashtra',
+              locality: f.properties?.['addr:suburb'] || f.properties?.['addr:neighbourhood'] || '',
+              city: f.properties?.['addr:city'] || 'Nagpur',
+              lat: Array.isArray(coords) && coords.length >= 2 ? coords[1] : null,
+              lng: Array.isArray(coords) && coords.length >= 2 ? coords[0] : null,
+              contactNumber: f.properties?.phone || f.properties?.['contact:phone'] || 'Not listed',
+              sourceUrl: 'https://www.openstreetmap.org',
+              sourceName: 'OpenStreetMap GeoJSON Export',
+            };
+          });
+        } else {
+          rawRows = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.records) ? parsed.records : [parsed];
+        }
+      }
+
+      if (rawRows.length > 0 && detectedSchema === 'STANDARD_LIFELINK_CATALOG') {
+        const sample = rawRows[0];
+        if (sample['Hospital Name'] && (sample['Specialities Empanelled'] || sample['Hospital Type'])) {
+          detectedSchema = 'PMJAY_NHA_EMPANELLED';
+        } else if (sample['Facility Name'] && (sample['Facility Level'] || sample['MIS Code'])) {
+          detectedSchema = 'DHS_MAHARASHTRA_DIRECTORY';
+        } else if (sample['Doctor Name'] || (sample.name && sample.specialization && sample.registrationNumber)) {
+          detectedSchema = 'MMC_DOCTOR_REGISTRY';
+        }
+      }
+
+      if (entityType === 'DOCTOR' || detectedSchema === 'MMC_DOCTOR_REGISTRY') {
+        const mappedDocs = rawRows.map((r) => {
+          if (detectedSchema === 'MMC_DOCTOR_REGISTRY') {
+            return convertMmcRowToDoctorCandidate(r);
+          }
+          return {
+            name: r.name || r.doctor_name || r['Doctor Name'] || r['Name of Doctor'] || '',
+            specialization: r.specialization || r.speciality || r['Speciality'] || r['Specialization'] || 'General Medicine',
+            designation: r.designation || r['Designation'] || null,
+            qualifications: r.qualifications || r['Qualification'] || null,
+            experienceYears: r.experienceYears ? Number(r.experienceYears) : null,
+            registrationNumber: r.registrationNumber || r.reg_no || r['Registration Number'] || r['Reg No'] || null,
+            registrationAuthority: r.registrationAuthority || 'Maharashtra Medical Council',
+            contactPhone: r.contactPhone || r.phone || r['Phone'] || null,
+            professionalAddress: r.professionalAddress || r.hospital_name || r['Hospital / Clinic'] || 'Nagpur, Maharashtra',
+            hospitalId: r.hospitalId || null,
+            sourceUrl: r.sourceUrl || r.source_url || 'https://nagpur.gov.in',
+            sourceName: r.sourceName || 'Doctor Registry Import',
+          };
+        });
+        const preview = await validateDoctorBatch(mappedDocs);
+        return res.status(200).json({ success: true, entityType: 'DOCTOR', detectedSchema, parsedCount: mappedDocs.length, preview });
+      }
+
+      if (entityType === 'AMBULANCE') {
+        const mappedAmb = rawRows.map((r) => ({
+          serviceName: r.serviceName || r.provider_name || r.name || '',
+          operatorType: (r.operatorType || r.operator_type || 'PRIVATE_OPERATOR').toUpperCase(),
+          contactNumber: r.contactNumber || r.contact_number || r.phone || '',
+          address: r.address || '',
+          locality: r.locality || '',
+          tehsil: resolveNagpurTaluka({ tehsil: r.tehsil || r.taluka, address: r.address, locality: r.locality }),
+          city: r.city || 'Nagpur',
+          district: 'Nagpur',
+          operatingArea: r.operatingArea || `${r.tehsil || r.taluka || 'Nagpur'}, Nagpur District`,
+          lat: r.lat !== '' && r.lat !== undefined ? Number(r.lat) : null,
+          lng: r.lng !== '' && r.lng !== undefined ? Number(r.lng) : null,
+          sourceUrl: r.sourceUrl || r.source_url || 'https://nagpur.gov.in',
+          sourceName: r.sourceName || 'Admin CSV/JSON Import',
+        }));
+        const preview = await validateAmbulanceBatch(mappedAmb);
+        return res.status(200).json({ success: true, entityType, detectedSchema, parsedCount: mappedAmb.length, preview });
+      }
+
+      const mappedFac = rawRows.map((r) => {
+        if (detectedSchema === 'PMJAY_NHA_EMPANELLED') {
+          return convertPmjayRowToFacilityCandidate(r);
+        }
+        if (detectedSchema === 'DHS_MAHARASHTRA_DIRECTORY') {
+          return convertDhsRowToFacilityCandidate(r);
+        }
+
+        const lat = r.lat !== '' && r.lat !== undefined && r.lat !== null ? Number(r.lat) : r.latitude ? Number(r.latitude) : null;
+        const lng = r.lng !== '' && r.lng !== undefined && r.lng !== null ? Number(r.lng) : r.longitude ? Number(r.longitude) : null;
+        const tehsil = resolveNagpurTaluka({ tehsil: r.tehsil || r.taluka, address: r.address, locality: r.locality, pincode: r.pincode, lat, lng });
+        const rawType = String(r.facilityType || r.facility_type || 'CLINIC').trim().toUpperCase();
+        const normalizedFacilityType =
+          rawType === 'PHC'
+            ? 'PRIMARY_HEALTH_CENTRE'
+            : rawType === 'CHC'
+              ? 'COMMUNITY_HEALTH_CENTRE'
+              : rawType === 'DIAGNOSTIC' || rawType === 'DIAGNOSTIC_CENTRE'
+                ? 'DIAGNOSTIC_LAB'
+                : rawType;
+        return {
+          name: r.name || r.facility_name || '',
+          facilityType: normalizedFacilityType,
+          ownership: (r.ownership || r.ownership_type || 'PRIVATE').toUpperCase(),
+          address: r.address || `${tehsil}, Nagpur District`,
+          locality: r.locality || tehsil,
+          village: r.village || undefined,
+          tehsil,
+          city: r.city || (tehsil === 'Nagpur Urban' ? 'Nagpur' : tehsil),
+          district: 'Nagpur',
+          pincode: r.pincode || r.pin_code || undefined,
+          lat: Number.isFinite(lat as number) ? lat : null,
+          lng: Number.isFinite(lng as number) ? lng : null,
+          contactNumber: r.contactNumber || r.contact_number || r.phone || r.main_phone || '',
+          emergencyPhone: r.emergencyPhone || r.emergency_phone || undefined,
+          website: r.website || undefined,
+          registrationNumber: r.registrationNumber || r.registration_number || undefined,
+          specialties: Array.isArray(r.specialties)
+            ? r.specialties
+            : typeof r.specialties === 'string'
+              ? r.specialties.split(/[;,]+/).map((s: string) => s.trim()).filter(Boolean)
+              : [],
+          sourceUrl: r.sourceUrl || r.source_url || 'https://nagpur.gov.in',
+          sourceName: r.sourceName || 'Admin CSV/JSON Import',
+        };
+      });
+      const preview = await validateFacilityBatch(mappedFac);
+      return res.status(200).json({ success: true, entityType: 'FACILITY', detectedSchema, parsedCount: mappedFac.length, preview });
+    } catch (err: any) {
+      return res.status(400).json({ status: 'fail', message: err?.message || 'Failed to parse import file' });
+    }
+  }
+);
+
+router.get(
+  '/admin/export',
+  authenticate as any,
+  authorize([Role.SUPER_ADMIN]) as any,
+  async (req: Request, res: Response) => {
+    try {
+      const format = String(req.query.format || 'csv').toLowerCase();
+      if (format === 'json') {
+        const facilities = await prisma.directoryFacility.findMany({ orderBy: { tehsil: 'asc' } });
+        const ambulances = await prisma.directoryAmbulanceService.findMany({ orderBy: { tehsil: 'asc' } });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="nagpur-healthcare-directory.json"');
+        return res.status(200).send(JSON.stringify({ facilities, ambulances }, null, 2));
+      }
+      const csv = await exportFacilitiesToCsv();
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="nagpur-healthcare-facilities.csv"');
+      return res.status(200).send(csv);
+    } catch (err: any) {
+      return res.status(500).json({ status: 'error', message: err?.message || 'Failed to export directory' });
     }
   }
 );

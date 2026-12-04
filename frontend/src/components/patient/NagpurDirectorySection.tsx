@@ -7,6 +7,7 @@ import {
   MapPinOff,
   ExternalLink,
   Navigation,
+  Shield,
   ShieldCheck,
   Search,
   CheckCircle2,
@@ -108,14 +109,17 @@ interface DirectoryMeta {
 
 interface NagpurDirectorySectionProps {
   apiFetch: (url: string, options?: RequestInit) => Promise<any>;
-  userLat?: number;
-  userLng?: number;
-  geoPermission?: 'PROMPT' | 'GRANTED' | 'DENIED';
+  userLat?: number | null;
+  userLng?: number | null;
+  geoPermission?: 'PROMPT' | 'GRANTED' | 'DENIED' | 'UNAVAILABLE';
   locLoading?: boolean;
   onRequestLocation?: () => void;
   onDetectLocation?: () => void;
   onNavigateTab?: (tab: string) => void;
   onSelectHospitalForMap?: (hospitalId: string) => void;
+  onBookDoctorAtHospital?: (hospitalName: string) => void;
+  onBookAmbulanceToHospital?: (hospitalId: string) => void;
+  initialSearchQuery?: string;
 }
 
 const NAGPUR_LOCALITIES = [
@@ -151,6 +155,23 @@ const NAGPUR_LOCALITIES = [
   'Narkhed',
 ];
 
+const NAGPUR_14_TALUKAS = [
+  'Nagpur Urban',
+  'Nagpur Rural',
+  'Kamptee',
+  'Hingna',
+  'Kalmeshwar',
+  'Katol',
+  'Narkhed',
+  'Saoner',
+  'Parseoni',
+  'Ramtek',
+  'Mouda',
+  'Umred',
+  'Kuhi',
+  'Bhiwapur',
+];
+
 export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
   apiFetch,
   userLat,
@@ -161,6 +182,9 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
   onDetectLocation,
   onNavigateTab,
   onSelectHospitalForMap,
+  onBookDoctorAtHospital,
+  onBookAmbulanceToHospital,
+  initialSearchQuery = '',
 }) => {
   const [records, setRecords] = useState<DirectoryRecord[]>([]);
   const [meta, setMeta] = useState<DirectoryMeta | null>(null);
@@ -175,10 +199,20 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
   const mapContainerRef = useRef<HTMLDivElement>(null);
 
   // Search & Filter state
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCoverageGroup, setSelectedCoverageGroup] = useState<'ALL' | 'NAGPUR_CITY' | 'NAGPUR_DISTRICT_RURAL'>('ALL');
-  const [selectedCategory, setSelectedCategory] = useState<'ALL' | 'HOSPITAL' | 'CLINIC' | 'AMBULANCE_PROVIDER' | 'OFFICIAL_EMERGENCY_HELPLINE'>('ALL');
+  const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
+
+  useEffect(() => {
+    if (initialSearchQuery !== undefined) {
+      setSearchQuery(initialSearchQuery);
+      setPage(1);
+    }
+  }, [initialSearchQuery]);
+  const [selectedCoverageGroup, setSelectedCoverageGroup] = useState<'ALL' | 'NAGPUR_CITY' | 'NAGPUR_DISTRICT'>('ALL');
+  const [selectedCategory, setSelectedCategory] = useState<'ALL' | 'HOSPITAL' | 'CLINIC' | 'PHC_CHC' | 'DIAGNOSTIC' | 'DENTAL_PHYSIO' | 'AMBULANCE_PROVIDER' | 'OFFICIAL_EMERGENCY_HELPLINE'>('ALL');
+  const [selectedTehsil, setSelectedTehsil] = useState('ALL');
+  const [selectedOwnership, setSelectedOwnership] = useState('ALL');
   const [selectedLocality, setSelectedLocality] = useState('All Localities');
+  const [page, setPage] = useState(1);
   const [partnerOnly, setPartnerOnly] = useState(false);
   const [emergencyDeskOnly, setEmergencyDeskOnly] = useState(false);
   const [showFiltersPanel, setShowFiltersPanel] = useState(false);
@@ -257,19 +291,26 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
 
   const isLocationGranted = geoPermission === 'GRANTED' && typeof userLat === 'number' && typeof userLng === 'number';
 
-  const fetchDirectory = async () => {
+  const fetchDirectory = async (targetPage = page, searchOverride?: string) => {
     setLoading(true);
     setError(null);
     try {
-      let url = `/directory/unified?type=${selectedCategory}&city=Nagpur&limit=100`;
+      let url = `/directory/unified?type=${selectedCategory}&district=Nagpur&limit=24&page=${targetPage}`;
 
       // Pass user location ONLY if actually permitted by browser
       if (isLocationGranted && userLat && userLng) {
         url += `&lat=${userLat}&lng=${userLng}`;
       }
 
-      if (searchQuery.trim()) {
-        url += `&search=${encodeURIComponent(searchQuery.trim())}`;
+      const activeSearch = (searchOverride !== undefined ? searchOverride : searchQuery).trim();
+      if (activeSearch) {
+        url += `&search=${encodeURIComponent(activeSearch)}`;
+      }
+      if (selectedTehsil !== 'ALL') {
+        url += `&tehsil=${encodeURIComponent(selectedTehsil)}`;
+      }
+      if (selectedOwnership !== 'ALL') {
+        url += `&ownership=${encodeURIComponent(selectedOwnership)}`;
       }
       if (selectedLocality !== 'All Localities') {
         url += `&locality=${encodeURIComponent(selectedLocality)}`;
@@ -277,29 +318,47 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
       if (selectedCoverageGroup !== 'ALL') {
         url += `&coverageGroup=${encodeURIComponent(selectedCoverageGroup)}`;
       }
+      if (emergencyDeskOnly) {
+        url += `&emergencyOnly=true`;
+      }
 
       const res = await apiFetch(url);
-      if (res.success) {
+      if (res && res.success) {
         setRecords(res.data || []);
         setMeta(res.meta || null);
       } else {
-        setError(res.message || 'Failed to load healthcare directory.');
+        setRecords([]);
+        setMeta(null);
+        setError(res?.message || 'Unable to load directory.');
       }
     } catch (err: any) {
       console.error('Failed to load healthcare directory:', err);
-      setError(err?.message || 'Network error while querying healthcare directory.');
+      setRecords([]);
+      setMeta(null);
+      setError(err?.message || 'Unable to load directory due to a network error.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchDirectory();
-  }, [selectedCategory, selectedCoverageGroup, selectedLocality, isLocationGranted, userLat, userLng]);
+    setPage(1);
+    fetchDirectory(1);
+  }, [selectedCategory, selectedCoverageGroup, selectedTehsil, selectedOwnership, selectedLocality, emergencyDeskOnly, isLocationGranted, userLat, userLng]);
+
+  useEffect(() => {
+    if (initialSearchQuery !== undefined && initialSearchQuery.trim() && initialSearchQuery.trim() !== searchQuery.trim()) {
+      const normalized = initialSearchQuery.trim();
+      setSearchQuery(normalized);
+      setPage(1);
+      fetchDirectory(1, normalized);
+    }
+  }, [initialSearchQuery]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    fetchDirectory();
+    setPage(1);
+    fetchDirectory(1);
   };
 
   // Client-side filter refinements (partnerOnly, emergencyDeskOnly)
@@ -315,23 +374,40 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
     let count = 0;
     if (selectedCoverageGroup !== 'ALL') count++;
     if (selectedCategory !== 'ALL') count++;
+    if (selectedTehsil !== 'ALL') count++;
+    if (selectedOwnership !== 'ALL') count++;
     if (selectedLocality !== 'All Localities') count++;
     if (partnerOnly) count++;
     if (emergencyDeskOnly) count++;
     if (searchQuery.trim()) count++;
     return count;
-  }, [selectedCoverageGroup, selectedCategory, selectedLocality, partnerOnly, emergencyDeskOnly, searchQuery]);
+  }, [selectedCoverageGroup, selectedCategory, selectedTehsil, selectedOwnership, selectedLocality, partnerOnly, emergencyDeskOnly, searchQuery]);
 
   const resetAllFilters = () => {
+    const noDropdownFilterChanged =
+      selectedCoverageGroup === 'ALL' &&
+      selectedCategory === 'ALL' &&
+      selectedTehsil === 'ALL' &&
+      selectedOwnership === 'ALL' &&
+      selectedLocality === 'All Localities' &&
+      !emergencyDeskOnly;
+
     setSearchQuery('');
     setSelectedCoverageGroup('ALL');
     setSelectedCategory('ALL');
+    setSelectedTehsil('ALL');
+    setSelectedOwnership('ALL');
     setSelectedLocality('All Localities');
+    setPage(1);
     setPartnerOnly(false);
     setEmergencyDeskOnly(false);
     setSelectedHospitalId(null);
     setSelectedAmbulanceProviderId(null);
     setSelectedHospitalRoute(null);
+
+    if (noDropdownFilterChanged) {
+      fetchDirectory(1, '');
+    }
   };
 
   const [selectedAmbulanceProviderId, setSelectedAmbulanceProviderId] = useState<string | null>(null);
@@ -636,9 +712,11 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                 type="button"
                 onClick={() => {
                   setSearchQuery('');
-                  fetchDirectory();
+                  setPage(1);
+                  fetchDirectory(1, '');
                 }}
-                className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                aria-label="Clear search query"
+                className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -655,11 +733,10 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
             <button
               type="button"
               onClick={() => setShowFiltersPanel((prev) => !prev)}
-              className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex items-center gap-1.5 ${
-                showFiltersPanel || activeFiltersCount > 0
+              className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex items-center gap-1.5 ${showFiltersPanel || activeFiltersCount > 0
                   ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
                   : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
+                }`}
               title="Toggle filter controls"
             >
               <SlidersHorizontal className="w-4 h-4" />
@@ -671,7 +748,7 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
             </button>
             <button
               type="button"
-              onClick={fetchDirectory}
+              onClick={() => fetchDirectory(1)}
               className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               title="Refresh directory"
             >
@@ -692,33 +769,30 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedCoverageGroup('NAGPUR_CITY')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    selectedCoverageGroup === 'NAGPUR_CITY'
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${selectedCoverageGroup === 'NAGPUR_CITY'
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
+                    }`}
                 >
                   Nagpur City
                 </button>
                 <button
                   type="button"
                   onClick={() => setSelectedCoverageGroup('ALL')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    selectedCoverageGroup === 'ALL'
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${selectedCoverageGroup === 'ALL'
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
+                    }`}
                 >
                   Nagpur District
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSelectedCoverageGroup('NAGPUR_DISTRICT_RURAL')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                    selectedCoverageGroup === 'NAGPUR_DISTRICT_RURAL'
+                  onClick={() => setSelectedCoverageGroup('NAGPUR_DISTRICT')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${selectedCoverageGroup === 'NAGPUR_DISTRICT'
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
+                    }`}
                 >
                   Rural Tehsils
                 </button>
@@ -727,7 +801,7 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
 
             {/* Quick stats indicator */}
             <div className="text-2xs font-medium text-slate-400 dark:text-slate-500">
-              {meta ? `${filteredRecords.length} results of ${meta.totalCatalogRecords || 85} catalog facilities` : 'Nagpur Pilot Directory'}
+              {meta ? `${meta.total ?? filteredRecords.length} matching records (${meta.totalCatalogRecords ?? meta.total} district catalog)` : 'Nagpur District Directory'}
             </div>
           </div>
 
@@ -736,46 +810,64 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
             <button
               type="button"
               onClick={() => setSelectedCategory('ALL')}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                selectedCategory === 'ALL'
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${selectedCategory === 'ALL'
                   ? 'bg-emerald-600 text-white shadow-sm'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
+                }`}
             >
               All Categories
             </button>
             <button
               type="button"
               onClick={() => setSelectedCategory('HOSPITAL')}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                selectedCategory === 'HOSPITAL'
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${selectedCategory === 'HOSPITAL'
                   ? 'bg-emerald-600 text-white shadow-sm'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
+                }`}
             >
               <Building2 className="w-3.5 h-3.5" />
               <span>Hospitals</span>
             </button>
             <button
               type="button"
-              onClick={() => setSelectedCategory('CLINIC')}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                selectedCategory === 'CLINIC'
+              onClick={() => setSelectedCategory('PHC_CHC')}
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${selectedCategory === 'PHC_CHC'
                   ? 'bg-emerald-600 text-white shadow-sm'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
+                }`}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>PHCs & CHCs</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedCategory('CLINIC')}
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${selectedCategory === 'CLINIC'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
             >
               <Activity className="w-3.5 h-3.5" />
               <span>Clinics & Centres</span>
             </button>
             <button
               type="button"
-              onClick={() => setSelectedCategory('AMBULANCE_PROVIDER')}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                selectedCategory === 'AMBULANCE_PROVIDER'
+              onClick={() => setSelectedCategory('DIAGNOSTIC')}
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${selectedCategory === 'DIAGNOSTIC'
                   ? 'bg-emerald-600 text-white shadow-sm'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
+                }`}
+            >
+              <Stethoscope className="w-3.5 h-3.5" />
+              <span>Labs & Blood Banks</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedCategory('AMBULANCE_PROVIDER')}
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${selectedCategory === 'AMBULANCE_PROVIDER'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
+                }`}
             >
               <Ambulance className="w-3.5 h-3.5" />
               <span>Ambulance Providers</span>
@@ -783,15 +875,41 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
             <button
               type="button"
               onClick={() => setSelectedCategory('OFFICIAL_EMERGENCY_HELPLINE')}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                selectedCategory === 'OFFICIAL_EMERGENCY_HELPLINE'
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${selectedCategory === 'OFFICIAL_EMERGENCY_HELPLINE'
                   ? 'bg-emerald-600 text-white shadow-sm'
                   : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
+                }`}
             >
               <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
               <span>Helplines</span>
             </button>
+
+            <div className="ml-auto flex items-center gap-2">
+              <select
+                value={selectedTehsil}
+                onChange={(e) => setSelectedTehsil(e.target.value)}
+                aria-label="Filter by Nagpur District Taluka"
+                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 cursor-pointer"
+              >
+                <option value="ALL">All 14 Talukas</option>
+                {NAGPUR_14_TALUKAS.map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+              <select
+                value={selectedOwnership}
+                onChange={(e) => setSelectedOwnership(e.target.value)}
+                aria-label="Filter by ownership"
+                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 cursor-pointer"
+              >
+                <option value="ALL">All Ownership</option>
+                <option value="GOVERNMENT_STATE">State Govt</option>
+                <option value="GOVERNMENT_CENTRAL">Central Govt</option>
+                <option value="GOVERNMENT_MUNICIPAL">NMC / Municipal</option>
+                <option value="PRIVATE">Private</option>
+                <option value="CHARITABLE_TRUST">Charitable Trust</option>
+              </select>
+            </div>
           </div>
 
           {/* Expandable Secondary Filters Panel */}
@@ -906,12 +1024,12 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                 {selectedCategory === 'HOSPITAL'
                   ? 'hospitals'
                   : selectedCategory === 'CLINIC'
-                  ? 'clinics & centres'
-                  : selectedCategory === 'AMBULANCE_PROVIDER'
-                  ? 'ambulance providers'
-                  : selectedCategory === 'OFFICIAL_EMERGENCY_HELPLINE'
-                  ? 'emergency helplines'
-                  : 'healthcare facilities & services'}{' '}
+                    ? 'clinics & centres'
+                    : selectedCategory === 'AMBULANCE_PROVIDER'
+                      ? 'ambulance providers'
+                      : selectedCategory === 'OFFICIAL_EMERGENCY_HELPLINE'
+                        ? 'emergency helplines'
+                        : 'healthcare facilities & services'}{' '}
                 {selectedLocality !== 'All Localities' ? `in ${selectedLocality}` : 'in Nagpur District'}
               </>
             )}
@@ -954,7 +1072,7 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
           <p className="text-xs text-rose-700 dark:text-rose-300 max-w-md">{error}</p>
           <button
             type="button"
-            onClick={fetchDirectory}
+            onClick={() => fetchDirectory(1)}
             className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
           >
             Retry Connection
@@ -969,20 +1087,37 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
             <Building2 className="w-6 h-6" />
           </div>
           <h3 className="text-base font-bold text-slate-800 dark:text-slate-200">
-            No Verified Facilities Match Your Filter
+            {searchQuery.trim()
+              ? `No matching records for "${searchQuery.trim()}"`
+              : 'No Verified Facilities Match Your Filter'}
           </h3>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md leading-relaxed">
-            No records matched {searchQuery ? `"${searchQuery}"` : 'your query'} in{' '}
+            No records matched {searchQuery.trim() ? `"${searchQuery.trim()}"` : 'your query'} in{' '}
             <strong className="text-slate-700 dark:text-slate-300">{selectedLocality}</strong>. LifeLink avoids inventing
             unverified facilities or coordinates.
           </p>
-          <button
-            type="button"
-            onClick={resetAllFilters}
-            className="mt-2 text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-          >
-            Reset all filters & show entire Nagpur district registry
-          </button>
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-3">
+            {searchQuery.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setPage(1);
+                  fetchDirectory(1, '');
+                }}
+                className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-emerald-600 text-white text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer"
+              >
+                Clear search
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="text-xs font-bold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+            >
+              Reset all filters & show entire Nagpur district registry
+            </button>
+          </div>
         </div>
       )}
 
@@ -1059,6 +1194,23 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                       <p className="text-3xs text-emerald-700 dark:text-emerald-300 mt-0.5 font-mono truncate">
                         GPS: {selectedHospital.lat?.toFixed(5)}, {selectedHospital.lng?.toFixed(5)} • Street View (Zoom 16)
                       </p>
+                      {selectedHospitalRoute ? (
+                        <p className="text-[11px] font-bold text-teal-800 dark:text-teal-200 mt-1 flex flex-wrap items-center gap-2">
+                          <span>
+                            {selectedHospitalRoute.provider === 'OSRM' ? 'Road Route:' : 'Direct Distance:'}{' '}
+                            {selectedHospitalRoute.distanceKm} km
+                          </span>
+                          <span>•</span>
+                          <span>~{selectedHospitalRoute.durationMins} mins drive</span>
+                          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900">
+                            {selectedHospitalRoute.provider}
+                          </span>
+                        </p>
+                      ) : !isLocationGranted ? (
+                        <p className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-1">
+                          Enable GPS above to draw live turn-by-turn road route from your location.
+                        </p>
+                      ) : null}
                     </div>
                   </div>
 
@@ -1091,17 +1243,16 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
 
               {/* Leaflet Map Frame */}
               <div
-                className={`w-full rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 shadow-inner transition-all duration-300 ${
-                  isMapExpanded ? 'h-[500px]' : 'h-80 sm:h-96'
-                }`}
+                className={`w-full rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 shadow-inner transition-all duration-300 ${isMapExpanded ? 'h-[500px]' : 'h-80 sm:h-96'
+                  }`}
               >
                 <LeafletMap
                   center={
                     selectedHospital && selectedHospital.lat && selectedHospital.lng
                       ? [selectedHospital.lat, selectedHospital.lng]
                       : isLocationGranted && userLat && userLng
-                      ? [userLat, userLng]
-                      : [21.1458, 79.0882]
+                        ? [userLat, userLng]
+                        : [21.1458, 79.0882]
                   }
                   patientLoc={isLocationGranted && userLat && userLng ? [userLat, userLng] : null}
                   hospitals={mapHospitals}
@@ -1185,11 +1336,10 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                 id={`dir-card-${item.id}`}
                 key={item.id}
                 onClick={() => handleSelectHospital(item)}
-                className={`bg-white dark:bg-slate-900 border rounded-3xl p-6 shadow-sm transition-all duration-200 flex flex-col justify-between gap-5 group cursor-pointer ${
-                  isSelected
+                className={`bg-white dark:bg-slate-900 border rounded-3xl p-6 shadow-sm transition-all duration-200 flex flex-col justify-between gap-5 group cursor-pointer ${isSelected
                     ? 'border-emerald-500 bg-emerald-50/40 dark:bg-emerald-950/30 ring-2 ring-emerald-500/30 shadow-md'
                     : 'border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 hover:shadow-md'
-                }`}
+                  }`}
               >
                 <div className="space-y-3">
                   {/* Selected Active Badge */}
@@ -1207,15 +1357,14 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-3xs font-bold uppercase tracking-wider ${
-                          isHelpline
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-3xs font-bold uppercase tracking-wider ${isHelpline
                             ? 'bg-amber-100/70 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-900/60'
                             : item.isHospitalAffiliated
-                            ? 'bg-indigo-100/70 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900/60'
-                            : isHospital
-                            ? 'bg-blue-100/70 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-900/60'
-                            : 'bg-purple-100/70 dark:bg-purple-950/60 text-purple-800 dark:text-purple-300 border border-purple-200 dark:border-purple-900/60'
-                        }`}
+                              ? 'bg-indigo-100/70 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900/60'
+                              : isHospital
+                                ? 'bg-blue-100/70 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-900/60'
+                                : 'bg-purple-100/70 dark:bg-purple-950/60 text-purple-800 dark:text-purple-300 border border-purple-200 dark:border-purple-900/60'
+                          }`}
                       >
                         {isHelpline ? (
                           <ShieldAlert className="w-3 h-3 text-rose-500" />
@@ -1411,11 +1560,10 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                           e.stopPropagation();
                           handleSelectHospital(item);
                         }}
-                        className={`flex items-center justify-center gap-1.5 text-xs font-bold py-2.5 px-3 rounded-xl transition-all cursor-pointer ${
-                          isSelected
+                        className={`flex items-center justify-center gap-1.5 text-xs font-bold py-2.5 px-3 rounded-xl transition-all cursor-pointer ${isSelected
                             ? 'bg-emerald-600 text-white shadow-xs'
                             : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 border border-emerald-200 dark:border-emerald-800/50'
-                        }`}
+                          }`}
                         title="Focus and zoom facility on map (Zoom 16 street view)"
                       >
                         <MapPin className="w-3.5 h-3.5" />
@@ -1488,6 +1636,42 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
         </div>
       )}
 
+      {/* 7.5 PAGINATION BAR */}
+      {!loading && !error && meta && meta.totalPages > 1 && (
+        <div className="flex items-center justify-between bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl px-4 py-3 text-xs">
+          <span className="text-slate-500 dark:text-slate-400 font-medium">
+            Page <strong className="text-slate-900 dark:text-slate-100">{meta.page}</strong> of{' '}
+            <strong className="text-slate-900 dark:text-slate-100">{meta.totalPages}</strong> ({meta.total} total matching)
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => {
+                const next = Math.max(1, page - 1);
+                setPage(next);
+                fetchDirectory(next);
+              }}
+              className="px-3 py-1.5 rounded-xl font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              disabled={page >= meta.totalPages}
+              onClick={() => {
+                const next = Math.min(meta.totalPages, page + 1);
+                setPage(next);
+                fetchDirectory(next);
+              }}
+              className="px-3 py-1.5 rounded-xl font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 cursor-pointer"
+            >
+              Next Page
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 8. FACILITY DETAILS & VERIFICATION MODAL */}
       {inspectRecord && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -1523,22 +1707,20 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                 <button
                   type="button"
                   onClick={() => setModalTab('OVERVIEW')}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                    modalTab === 'OVERVIEW'
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${modalTab === 'OVERVIEW'
                       ? 'bg-slate-900 text-white dark:bg-emerald-600'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
+                    }`}
                 >
                   Facility Overview
                 </button>
                 <button
                   type="button"
                   onClick={() => setModalTab('DOCTORS')}
-                  className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                    modalTab === 'DOCTORS'
+                  className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${modalTab === 'DOCTORS'
                       ? 'bg-slate-900 text-white dark:bg-emerald-600'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
+                    }`}
                 >
                   <Stethoscope className="w-3.5 h-3.5" />
                   <span>Doctors & Specialists</span>
@@ -1616,6 +1798,20 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
                       <p>
                         <strong className="text-slate-700 dark:text-slate-300">Last Verified:</strong>{' '}
                         {formatIndianDateTime(inspectRecord.lastCheckedAt)}
+                      </p>
+                    )}
+                    {inspectRecord.sourceUrl && (
+                      <p className="pt-1">
+                        <strong className="text-slate-700 dark:text-slate-300">Official Source:</strong>{' '}
+                        <a
+                          href={inspectRecord.sourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-teal-600 dark:text-teal-400 font-bold hover:underline inline-flex items-center gap-1 break-all"
+                        >
+                          <span>{inspectRecord.sourceType || inspectRecord.sourceUrl}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
                       </p>
                     )}
                   </div>
@@ -1800,7 +1996,7 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
             )}
 
             {/* Actions */}
-            <div className="pt-2 flex items-center justify-between border-t border-slate-100 dark:border-slate-800">
+            <div className="pt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => {
@@ -1811,13 +2007,57 @@ export const NagpurDirectorySection: React.FC<NagpurDirectorySectionProps> = ({
               >
                 Report Correction / Outdated Info
               </button>
-              <button
-                type="button"
-                onClick={() => setInspectRecord(null)}
-                className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white font-bold text-xs transition-colors cursor-pointer"
-              >
-                Close
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {inspectRecord.lat && inspectRecord.lng && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = inspectRecord;
+                      setInspectRecord(null);
+                      handleSelectHospital(target);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    <span>Route on Map</span>
+                  </button>
+                )}
+                {inspectRecord.recordType === 'HOSPITAL' && onBookDoctorAtHospital && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const hospName = inspectRecord.name;
+                      setInspectRecord(null);
+                      onBookDoctorAtHospital(hospName);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Stethoscope className="w-3.5 h-3.5" />
+                    <span>Book Doctor</span>
+                  </button>
+                )}
+                {inspectRecord.recordType === 'HOSPITAL' && onBookAmbulanceToHospital && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const hospId = inspectRecord.id;
+                      setInspectRecord(null);
+                      onBookAmbulanceToHospital(hospId);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Ambulance className="w-3.5 h-3.5" />
+                    <span>Book Ambulance</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setInspectRecord(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white font-bold text-xs transition-colors cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>

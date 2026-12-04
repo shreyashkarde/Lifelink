@@ -15,12 +15,26 @@ const io = new Server(server, {
 
 setupSocketHandlers(io);
 
-const PORT = Number(process.env.PORT) || 5000;
+const PORT = Number(process.env.PORT) || 5001;
 
 server.listen(PORT, '0.0.0.0', async () => {
   console.log(`[LifeLink] Backend Server running on port ${PORT} (0.0.0.0)`);
   console.log(`[LifeLink] Health check available at: http://localhost:${PORT}/api/v1/health`);
   console.log(`[LifeLink] DB Readiness check at: http://localhost:${PORT}/api/v1/health/ready`);
+
+  // Verify persistent DB reachability upfront when running in production or persistent mode
+  const isPersistentMode = process.env.NODE_ENV === 'production' || process.env.REQUIRE_PERSISTENT_DB === 'true';
+  if (isPersistentMode) {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      console.log('[LifeLink Readiness] PostgreSQL connection verified.');
+    } catch (dbErr: any) {
+      console.error(
+        '[LifeLink Readiness ERROR] PostgreSQL is unreachable; refusing silent fallback to in-memory storage. /api/v1/health/ready will report HTTP 503:',
+        dbErr?.message || dbErr
+      );
+    }
+  }
 
   // System Startup Recovery
   try {

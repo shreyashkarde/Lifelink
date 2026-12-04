@@ -190,7 +190,7 @@ cp frontend/.env.example frontend/.env
 
 **Backend Configuration (`backend/.env`):**
 ```env
-PORT=5001
+PORT=5000
 NODE_ENV="development"
 DATABASE_URL="postgresql://postgres:postgres@localhost:5432/lifelink?schema=public"
 USE_IN_MEMORY_DB="false"
@@ -204,8 +204,8 @@ VITE_SUPABASE_PUBLISHABLE_KEY="sb_publishable_YbvJcYIqDoz9Fd-yxbOoPw_-0sPlLrN"
 
 **Frontend Configuration (`frontend/.env`):**
 ```env
-VITE_API_URL="/api"
-VITE_WS_URL=""
+VITE_API_URL="http://localhost:5000/api"
+VITE_WS_URL="http://localhost:5000"
 VITE_SUPABASE_URL="https://newrxpzszdgroyqfffaa.supabase.co"
 VITE_SUPABASE_PUBLISHABLE_KEY="sb_publishable_YbvJcYIqDoz9Fd-yxbOoPw_-0sPlLrN"
 ```
@@ -226,13 +226,13 @@ npm run prisma:seed --prefix backend
 
 ### Step 5: Start the Development Servers
 ```bash
-# Runs backend on port 5001 and frontend on port 5173 simultaneously
+# Runs backend on port 5000 and frontend on port 5173 simultaneously
 npm run dev
 ```
 
 - **Frontend**: [http://localhost:5173](http://localhost:5173)
-- **Backend API**: [http://localhost:5001/api/v1/health](http://localhost:5001/api/v1/health)
-- **Database Readiness**: [http://localhost:5001/api/v1/health/ready](http://localhost:5001/api/v1/health/ready)
+- **Backend API**: [http://localhost:5000/api/v1/health](http://localhost:5000/api/v1/health)
+- **Database Readiness**: [http://localhost:5000/api/v1/health/ready](http://localhost:5000/api/v1/health/ready)
 
 ---
 

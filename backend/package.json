@@ -9,6 +9,8 @@
     "dev": "ts-node src/server.ts",
     "type-check": "tsc --noEmit",
     "test": "ts-node tests/foundation.test.ts && ts-node tests/auth.test.ts && ts-node tests/india_auth.test.ts && ts-node tests/dispatch.test.ts && ts-node tests/e2e_repair.test.ts && ts-node tests/security_hardening.test.ts && ts-node tests/notification_engine.test.ts && ts-node tests/master_prompt_07_validation.test.ts && ts-node tests/production_readiness.test.ts && ts-node tests/fleet_dispatch_service_area.test.ts && ts-node tests/nani_conversational_ai.test.ts && ts-node tests/multi_city_expansion.test.ts && ts-node tests/observability_recovery.test.ts && ts-node tests/nagpur_pilot_acceptance.test.ts && ts-node tests/geospatial_map_routing.test.ts && ts-node tests/hospital_capacity_management.test.ts && ts-node tests/emergency_health_profile.test.ts && ts-node tests/trusted_contacts_trip_sharing.test.ts && ts-node tests/doctor_scheduling_opd_reliability.test.ts && ts-node tests/command_center_operations.test.ts && ts-node tests/network_resilience_offline.test.ts && ts-node tests/emergency_operations_analytics.test.ts && ts-node tests/nagpur_directory_pipeline.test.ts && ts-node tests/real_world_network_activation.test.ts && ts-node tests/geospatial_routing_truth.test.ts && ts-node tests/hospital_doctor_directory.test.ts",
+    "test:cross-platform": "ts-node tests/cross_platform_integration.test.ts",
+    "test:doctor-discovery": "ts-node tests/doctor_discovery_booking.test.ts",
     "test:shared-architecture": "ts-node tests/shared_multidevice_architecture.test.ts",
     "test:sos-test-workflow": "ts-node tests/emergency_test_workflow.test.ts",
     "test:premium-auth": "ts-node tests/premium_auth_otp.test.ts",

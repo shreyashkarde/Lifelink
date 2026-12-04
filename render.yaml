@@ -19,7 +19,9 @@ services:
       - key: DATABASE_URL
         sync: false # Set in Render Dashboard from Supabase Database Connection Pooler
       - key: CORS_ORIGIN
-        sync: false # Set in Render Dashboard: e.g. https://lifelink-web.vercel.app
+        sync: false # Set in Render Dashboard: comma-separated origins, e.g. https://lifelink-web.vercel.app,https://lifelink-mobile.vercel.app
+      - key: DEMO_MODE
+        sync: false # Optional: set to "true" ONLY in designated demo environments (never enable in strict clinical production)
       - key: JWT_SECRET
         generateValue: true
       - key: JWT_REFRESH_SECRET

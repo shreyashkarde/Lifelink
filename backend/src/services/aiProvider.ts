@@ -22,6 +22,8 @@ export interface AiGenerateOptions {
   tools?: ToolDefinition[];
   authUser?: { id: string; role: string; name?: string } | null;
   allowExternalAi?: boolean;
+  lat?: number;
+  lng?: number;
 }
 
 export interface ToolCallProposal {
@@ -77,17 +79,39 @@ export interface IAiAdapter {
  */
 export class OllamaAiAdapter implements IAiAdapter {
   name: AiProviderType = 'ollama';
-  baseUrl: string;
-  modelIdentifier: string;
+  private explicitBaseUrl?: string;
+  private explicitModel?: string;
   timeoutMs: number = process.env.OLLAMA_TIMEOUT_MS ? parseInt(process.env.OLLAMA_TIMEOUT_MS) : 35000;
   maxTokens: number = 380;
   fallbackInstalledModel?: string;
 
   constructor(options?: { baseUrl?: string; model?: string; timeoutMs?: number; maxTokens?: number }) {
-    this.baseUrl = options?.baseUrl || process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
-    this.modelIdentifier = options?.model || process.env.NANI_LOCAL_MODEL || process.env.NANI_MODEL || 'qwen3:4b';
-    if (options?.timeoutMs) this.timeoutMs = options.timeoutMs;
-    if (options?.maxTokens) this.maxTokens = options.maxTokens;
+    if (options?.baseUrl !== undefined) this.explicitBaseUrl = options.baseUrl.replace(/\/+$/, '');
+    if (options?.model !== undefined) this.explicitModel = options.model;
+    if (options?.timeoutMs !== undefined) this.timeoutMs = options.timeoutMs;
+    if (options?.maxTokens !== undefined) this.maxTokens = options.maxTokens;
+  }
+
+  get baseUrl(): string {
+    return (
+      this.explicitBaseUrl !== undefined
+        ? this.explicitBaseUrl
+        : (process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434')
+    ).replace(/\/+$/, '');
+  }
+
+  set baseUrl(val: string) {
+    this.explicitBaseUrl = String(val || '').replace(/\/+$/, '');
+  }
+
+  get modelIdentifier(): string {
+    return this.explicitModel !== undefined
+      ? this.explicitModel
+      : (process.env.NANI_LOCAL_MODEL || process.env.NANI_MODEL || 'qwen3:4b');
+  }
+
+  set modelIdentifier(val: string) {
+    this.explicitModel = val;
   }
 
   isZeroCost(): boolean {
@@ -297,9 +321,9 @@ export class OllamaAiAdapter implements IAiAdapter {
  */
 export class GroqAiAdapter implements IAiAdapter {
   name: AiProviderType = 'groq';
-  baseUrl: string;
-  modelIdentifier: string;
-  apiKey: string;
+  private explicitBaseUrl?: string;
+  private explicitModel?: string;
+  private explicitApiKey?: string;
   timeoutMs: number = 12000;
   maxTokens: number = 400;
   rateLimitedUntil: number = 0;
@@ -312,11 +336,45 @@ export class GroqAiAdapter implements IAiAdapter {
     timeoutMs?: number;
     maxTokens?: number;
   }) {
-    this.baseUrl = (options?.baseUrl || process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/+$/, '');
-    this.modelIdentifier = options?.model || process.env.NANI_GROQ_MODEL || 'openai/gpt-oss-20b';
-    this.apiKey = (options?.apiKey || process.env.GROQ_API_KEY || '').trim();
-    if (options?.timeoutMs) this.timeoutMs = options.timeoutMs;
-    if (options?.maxTokens) this.maxTokens = options.maxTokens;
+    if (options?.baseUrl !== undefined) this.explicitBaseUrl = options.baseUrl.replace(/\/+$/, '');
+    if (options?.model !== undefined) this.explicitModel = options.model;
+    if (options?.apiKey !== undefined) this.explicitApiKey = options.apiKey.trim();
+    if (options?.timeoutMs !== undefined) this.timeoutMs = options.timeoutMs;
+    if (options?.maxTokens !== undefined) this.maxTokens = options.maxTokens;
+  }
+
+  get baseUrl(): string {
+    return (
+      this.explicitBaseUrl !== undefined
+        ? this.explicitBaseUrl
+        : (process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1')
+    ).replace(/\/+$/, '');
+  }
+
+  set baseUrl(val: string) {
+    this.explicitBaseUrl = String(val || '').replace(/\/+$/, '');
+  }
+
+  get modelIdentifier(): string {
+    return this.explicitModel !== undefined
+      ? this.explicitModel
+      : (process.env.NANI_GROQ_MODEL || 'openai/gpt-oss-20b');
+  }
+
+  set modelIdentifier(val: string) {
+    this.explicitModel = val;
+  }
+
+  get apiKey(): string {
+    return (
+      this.explicitApiKey !== undefined
+        ? this.explicitApiKey
+        : (process.env.GROQ_API_KEY || '')
+    ).trim();
+  }
+
+  set apiKey(val: string) {
+    this.explicitApiKey = String(val || '').trim();
   }
 
   isZeroCost(): boolean {
@@ -661,9 +719,9 @@ export class GeminiAiAdapter implements IAiAdapter {
  */
 export class NvidiaAiAdapter implements IAiAdapter {
   name: AiProviderType = 'nvidia';
-  baseUrl: string;
-  modelIdentifier: string;
-  apiKey: string;
+  private explicitBaseUrl?: string;
+  private explicitModel?: string;
+  private explicitApiKey?: string;
   timeoutMs: number = 10000;
   maxTokens: number = 512;
 
@@ -674,11 +732,33 @@ export class NvidiaAiAdapter implements IAiAdapter {
     timeoutMs?: number;
     maxTokens?: number;
   }) {
-    this.baseUrl = (options?.baseUrl || process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, '');
-    this.modelIdentifier = options?.model || process.env.NANI_NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b';
-    this.apiKey = (options?.apiKey || process.env.NVIDIA_API_KEY || '').trim();
-    if (options?.timeoutMs) this.timeoutMs = options.timeoutMs;
-    if (options?.maxTokens) this.maxTokens = options.maxTokens;
+    if (options?.baseUrl !== undefined) this.explicitBaseUrl = options.baseUrl.replace(/\/+$/, '');
+    if (options?.model !== undefined) this.explicitModel = options.model;
+    if (options?.apiKey !== undefined) this.explicitApiKey = options.apiKey.trim();
+    if (options?.timeoutMs !== undefined) this.timeoutMs = options.timeoutMs;
+    if (options?.maxTokens !== undefined) this.maxTokens = options.maxTokens;
+  }
+
+  get baseUrl(): string {
+    return (
+      this.explicitBaseUrl !== undefined
+        ? this.explicitBaseUrl
+        : (process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1')
+    ).replace(/\/+$/, '');
+  }
+
+  get modelIdentifier(): string {
+    return this.explicitModel !== undefined
+      ? this.explicitModel
+      : (process.env.NANI_NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b');
+  }
+
+  get apiKey(): string {
+    return (
+      this.explicitApiKey !== undefined
+        ? this.explicitApiKey
+        : (process.env.NVIDIA_API_KEY || '')
+    ).trim();
   }
 
   isZeroCost(): boolean {
@@ -829,38 +909,189 @@ export class LocalHeuristicOfflineProvider implements IAiAdapter {
     const prompt = (options.prompt || '').trim();
     const lower = prompt.toLowerCase();
     const lang = (options.language || 'Hinglish').toLowerCase();
-    const isHindi = lang.includes('hindi') || lang.includes('hi');
+    const isHindi = lang.includes('hindi') || lang === 'hi-in' || lang === 'hi';
+    const isHinglish =
+      !isHindi &&
+      (lang.includes('hinglish') ||
+        /\b(mujhe|kahan|kaise|batao|kripya|aap|hai|karo|bhi|nahi|chahiye|aur|pe|me|se|apna|apne|kya|kyun|ha)\b/i.test(
+          prompt
+        ));
 
     let reply = '';
+    let toolCalls: ToolCallProposal[] | undefined = undefined;
 
-    if (lower.includes('sos') || lower.includes('emergency button')) {
+    // Check if query should trigger deterministic tools
+    if (
+      (lower.includes('ambulance status') ||
+        lower.includes('ambulance dispatch status') ||
+        lower.includes('where is my ambulance') ||
+        lower.includes('track ambulance') ||
+        lower.includes('track my ambulance') ||
+        lower.includes('ambulance kahan hai') ||
+        lower.includes('ambulance track') ||
+        lower.includes('gadi kahan')) &&
+      !lower.includes('request ambulance') &&
+      !lower.includes('book ambulance')
+    ) {
+      toolCalls = [
+        {
+          id: `tc_status_${Date.now()}`,
+          type: 'function',
+          function: {
+            name: 'get_confirmed_dispatch_status',
+            arguments: {},
+          },
+        },
+      ];
+      reply = isHindi
+        ? 'मैं आपके सक्रिय एम्बुलेंस अनुरोध की वास्तविक स्थिति की पुष्टि कर रही हूँ...'
+        : isHinglish
+          ? 'Main aapke active ambulance request ki live status check kar rahi hoon...'
+          : 'Checking real-time status of your active ambulance request...';
+    } else if (
+      (lower.includes('search hospital') ||
+        lower.includes('find hospital') ||
+        lower.includes('nearby hospital') ||
+        lower.includes('hospital near me') ||
+        lower.includes('near me') ||
+        lower.includes('top hospital') ||
+        lower.includes('hospitals dikhao') ||
+        lower.includes('hospital list') ||
+        lower.includes('paas ka hospital') ||
+        lower.includes('paas me hospital') ||
+        lower.includes('hospitals in') ||
+        lower.includes('phc in') ||
+        lower.includes('chc in') ||
+        lower.includes('hospital batao') ||
+        lower.includes('aspatal') ||
+        lower.includes('अस्पताल')) &&
+      !lower.includes('bed')
+    ) {
+      const matchTaluka = prompt.match(/\b(katol|narkhed|saoner|kalmeshwar|ramtek|mouda|parseoni|umred|kuhi|bhiwapur|hingna|kamptee|nagpur)\b/i);
+      const hasGenericPhrasing =
+        lower.includes('near') ||
+        lower.includes('paas') ||
+        lower.includes('top hospital') ||
+        lower.includes('hospitals dikhao') ||
+        lower.includes('hospital list');
+      toolCalls = [
+        {
+          id: `tc_hosp_${Date.now()}`,
+          type: 'function',
+          function: {
+            name: 'search_hospitals',
+            arguments: {
+              search: matchTaluka ? undefined : (hasGenericPhrasing ? undefined : prompt),
+              tehsil: matchTaluka ? matchTaluka[1] : undefined,
+              lat: options.lat,
+              lng: options.lng,
+            },
+          },
+        },
+      ];
+      reply = isHindi
+        ? 'मैं आपके स्थान के आधार पर नागपुर जिले की आधिकारिक स्वास्थ्य डायरेक्टरी में निकटतम अस्पताल खोज रही हूँ...'
+        : isHinglish
+          ? 'Main aapki location ke aadhar par Nagpur district me nearest verified hospitals dhundh rahi hoon...'
+          : 'Searching verified healthcare directory for nearby facilities across Nagpur district...';
+    } else if (
+      lower.includes('doctor') ||
+      lower.includes('specialist') ||
+      lower.includes('cardiologist') ||
+      lower.includes('pediatrician') ||
+      lower.includes('डॉक्टर')
+    ) {
+      const matchTaluka = prompt.match(/\b(katol|narkhed|saoner|kalmeshwar|ramtek|mouda|parseoni|umred|kuhi|bhiwapur|hingna|kamptee|nagpur)\b/i);
+      toolCalls = [
+        {
+          id: `tc_doc_${Date.now()}`,
+          type: 'function',
+          function: {
+            name: 'search_doctors',
+            arguments: {
+              search: prompt,
+              tehsil: matchTaluka ? matchTaluka[1] : undefined,
+            },
+          },
+        },
+      ];
+      reply = isHindi
+        ? 'मैं नागपुर जिले के डॉक्टरों और विशेषज्ञों की सूची देख रही हूँ...'
+        : isHinglish
+          ? 'Main Nagpur district ke verified doctors ki list check kar rahi hoon...'
+          : 'Searching verified medical practitioners across Nagpur district...';
+    } else if (
+      lower.includes('how to use') ||
+      lower.includes('app guidance') ||
+      lower.includes('features') ||
+      lower.includes('kaise use kare') ||
+      lower.includes('help me with app')
+    ) {
+      toolCalls = [
+        {
+          id: `tc_app_${Date.now()}`,
+          type: 'function',
+          function: {
+            name: 'get_app_guidance',
+            arguments: { feature: 'GENERAL_OVERVIEW' },
+          },
+        },
+      ];
+      reply = isHindi
+        ? 'मैं लाइफलिंक के प्रमुख फीचर्स और नेविगेशन की जानकारी निकाल रही हूँ...'
+        : isHinglish
+          ? 'Main LifeLink ke features aur navigation guide load kar rahi hoon...'
+          : 'Loading LifeLink navigation and operational guidance...';
+    } else if (lower.includes('sos') || lower.includes('emergency button')) {
       reply = isHindi
         ? 'लाइफलिंक एसओएस (SOS) बटन 10 सेकंड की सुरक्षा विंडो के साथ आपातकालीन अलर्ट सक्रिय करता है। यदि इसे 10 सेकंड के भीतर रद्द नहीं किया जाता है, तो यह तुरंत आपके जीपीएस स्थान पर निकटतम उपलब्ध एम्बुलेंस को भेजने की प्रक्रिया शुरू करता है।'
-        : 'The LifeLink SOS button initiates an emergency alert with a 10-second safety cancellation window. If not cancelled within 10 seconds, it automatically dispatches the nearest ambulance to your GPS location.';
+        : isHinglish
+          ? 'LifeLink SOS button 10-second safety window ke saath emergency alert trigger karta hai. Agar cancel nahi kiya gaya, toh yeh turant aapke live GPS coordinates par nazdeeki verified ambulance dispatch kar deta hai.'
+          : 'The LifeLink SOS button initiates an emergency alert with a 10-second safety cancellation window. If not cancelled within 10 seconds, it automatically dispatches the nearest ambulance to your GPS location.';
     } else if (lower.includes('ambulance') || lower.includes('गाड़ी') || lower.includes('एम्बुलेंस')) {
       reply = isHindi
         ? 'लाइफलिंक सत्यापित एम्बुलेंस का समर्थन करता है: बेसिक लाइफ सपोर्ट (BLS), पैरामेडिक और कार्डियक मॉनिटरिंग के साथ एडवांस्ड लाइफ सपोर्ट (ALS), तथा श्वसन सहायता के लिए ऑक्सीजन सपोर्ट।'
-        : 'LifeLink coordinates verified ambulances: Basic Life Support (BLS), Advanced Life Support (ALS) with paramedic monitoring, and Oxygen Support for respiratory distress.';
+        : isHinglish
+          ? 'LifeLink verified ambulances coordinate karta hai: Basic Life Support (BLS), paramedic monitoring ke sath Advanced Life Support (ALS), aur respiratory care ke liye Oxygen Support.'
+          : 'LifeLink coordinates verified ambulances: Basic Life Support (BLS), Advanced Life Support (ALS) with paramedic monitoring, and Oxygen Support for respiratory distress.';
     } else if (lower.includes('bed') || lower.includes('hospital') || lower.includes('बेड') || lower.includes('अस्पताल')) {
       reply = isHindi
         ? 'आप अपने पेशेंट डैशबोर्ड में "Beds & Admissions" टैब के तहत वास्तविक समय में अस्पताल के बेड (जनरल वार्ड, आईसीयू, इमरजेंसी) की उपलब्धता देख सकते हैं और भर्ती का अनुरोध दर्ज कर सकते हैं।'
-        : 'You can check real-time hospital bed availability and submit admission requests under the "Beds & Admissions" tab in your Patient Dashboard.';
+        : isHinglish
+          ? 'Aap Patient Dashboard me "Beds & Admissions" tab me real-time verified ICU aur General beds check kar sakte hain, ya specific hospital ka naam bataiye.'
+          : 'You can check real-time hospital bed availability and submit admission requests under the "Beds & Admissions" tab in your Patient Dashboard.';
     } else if (lower.includes('doctor') || lower.includes('appointment') || lower.includes('opd') || lower.includes('डॉक्टर') || lower.includes('अपॉइंटमेंट')) {
       reply = isHindi
         ? 'आप अपॉइंटमेंट टैब में सत्यापित डॉक्टरों की सूची देख सकते हैं, वास्तविक समय के ओपीडी स्लॉट चुन सकते हैं, और क्रमिक टोकन नंबर के साथ अपॉइंटमेंट बुक कर सकते हैं।'
-        : 'You can browse verified doctors, view real-time OPD slots, and book appointments with persistent sequential token generation in the Appointments tab.';
+        : isHinglish
+          ? 'Aap verified doctors dekh sakte hain, real-time OPD consultation slots select kar sakte hain aur digital queue token number prapt kar sakte hain.'
+          : 'You can browse verified doctors, view real-time OPD slots, and book appointments with persistent sequential token generation in the Appointments tab.';
     } else if (lower.includes('diagnos') || lower.includes('prescrib') || lower.includes('medicine') || lower.includes('दवा') || lower.includes('इलाज')) {
       reply = isHindi
         ? 'नानी एक आपातकालीन देखभाल समन्वयक है और चिकित्सकीय निदान करने या दवाएं निर्धारित करने के लिए अधिकृत नहीं है। कृपया पेशेवर चिकित्सीय मूल्यांकन के लिए किसी योग्य चिकित्सक से परामर्श लें या ओपीडी अपॉइंटमेंट बुक करें।'
-        : 'Nani is an emergency care coordinator and is strictly prohibited from diagnosing medical conditions or prescribing medications. Please consult a licensed doctor or book an OPD consultation.';
-    } else if (lower.includes('fever') || lower.includes('cough') || lower.includes('बुखार') || lower.includes('खांसी')) {
+        : isHinglish
+          ? 'Nani ek emergency care coordinator hai aur is strictly prohibited from diagnosing medical conditions (medical diagnosis ya dawa prescribe karne ke liye authorized nahi hai). Kripya OPD consultation book karein ya qualified doctor se consult karein.'
+          : 'Nani is an emergency care coordinator and is strictly prohibited from diagnosing medical conditions or prescribing medications. Please consult a licensed doctor or book an OPD consultation.';
+    } else if (
+      lower.includes('fever') ||
+      lower.includes('cough') ||
+      lower.includes('bukhar') ||
+      lower.includes('sardi') ||
+      lower.includes('khansi') ||
+      lower.includes('बुखार') ||
+      lower.includes('खांसी')
+    ) {
       reply = isHindi
         ? 'हल्के बुखार या सर्दी के लिए पर्याप्त पानी पिएं, आराम करें और तापमान पर नज़र रखें। ध्यान दें: नानी कोई दवा नहीं लिखती। यदि बुखार 102°F से अधिक हो या 48 घंटे से ज्यादा रहे, तो कृपया तुरंत डॉक्टर से परामर्श लें।'
-        : 'For mild fever or cough, ensure adequate rest and fluid hydration. Please note: Nani does not prescribe medications. If fever persists over 48 hours or exceeds 102°F (38.9°C), please book an OPD doctor consultation.';
+        : isHinglish
+          ? 'Halke bukhar ya sardi ke liye aaram karein aur paryapt paani piyein. Dhyan rahe: Nani dava prescribe nahi karti. Agar bukhar 102°F se jyada ho ya 2 din se rahe, toh kripya doctor se consult karein.'
+          : 'For mild fever or cough, ensure adequate rest and fluid hydration. Please note: Nani does not prescribe medications. If fever persists over 48 hours or exceeds 102°F (38.9°C), please book an OPD doctor consultation.';
     } else if (lower.includes('headache') || lower.includes('सिरदर्द')) {
       reply = isHindi
         ? 'हल्के सिरदर्द के लिए शांत कमरे में विश्राम करें और पानी पिएं। यदि सिरदर्द अचानक और बहुत तीव्र हो, तो तुरंत 112 पर कॉल करें या लाल SOS बटन दबाएं।'
-        : 'For mild headaches, rest in a quiet space and hydrate. If the headache is sudden and unusually severe, please press the SOS button or call 112 immediately.';
+        : isHinglish
+          ? 'Halke sirdard ke liye shant jagah par vishram karein aur paani piyein. Agar dard achanak aur behad tez ho, toh kripya turant 112 dial karein ya red SOS button dabayein.'
+          : 'For mild headaches, rest in a quiet space and hydrate. If the headache is sudden and unusually severe, please press the SOS button or call 112 immediately.';
     } else if (
       lower.includes('medical id') ||
       lower.includes('health id') ||
@@ -871,7 +1102,9 @@ export class LocalHeuristicOfflineProvider implements IAiAdapter {
     ) {
       reply = isHindi
         ? 'आपका इमरजेंसी हेल्थ आईडी मरीज-नियंत्रित है और डीपीडीपी अधिनियम 2023 के तहत सुरक्षित है। अधिकृत स्वास्थ्य कर्मी आपात स्थिति में ब्रेक-ग्लास ऑडिट प्रक्रिया द्वारा ही डेटा देख सकते हैं।'
-        : 'Your LifeLink Emergency Health ID is patient-controlled and protected under the DPDP Act 2023. Verified responders access full records via audited break-glass emergency protocols.';
+        : isHinglish
+          ? 'Aapka Emergency Health ID patient-controlled hai aur DPDP Act 2023 ke antargat safe hai. Emergency responders audited break-glass protocol ke sath hi access kar sakte hain.'
+          : 'Your LifeLink Emergency Health ID is patient-controlled and protected under the DPDP Act 2023. Verified responders access full records via audited break-glass emergency protocols.';
     } else if (
       lower.includes('profile') ||
       lower.includes('blood') ||
@@ -881,15 +1114,28 @@ export class LocalHeuristicOfflineProvider implements IAiAdapter {
     ) {
       reply = isHindi
         ? 'आप "Emergency Health ID" टैब में अपनी स्वैच्छिक आपातकालीन स्वास्थ्य जानकारी (रक्त समूह, एलर्जी, पुरानी स्थितियां) दर्ज या अद्यतन कर सकते हैं।'
-        : 'You can update your voluntary emergency health information (blood group, allergies, conditions, and medications) with provenance tracking in the "Emergency Health ID" tab.';
-    } else if (lower.includes('who are you') || lower.includes('nani') || lower.includes('hello') || lower.includes('hi') || lower.includes('नमस्ते')) {
+        : isHinglish
+          ? 'Aap "Emergency Health ID" tab me apna blood group, allergies, aur emergency contacts update kar sakte hain.'
+          : 'You can update your voluntary emergency health information (blood group, allergies, conditions, and medications) with provenance tracking in the "Emergency Health ID" tab.';
+    } else if (
+      lower.includes('who are you') ||
+      lower.includes('nani') ||
+      lower.includes('hello') ||
+      lower.includes('hi') ||
+      lower.includes('नमस्ते') ||
+      lower.includes('namaste')
+    ) {
       reply = isHindi
         ? 'नमस्ते! मैं नानी हूँ, आपकी लाइफलिंक स्वास्थ्य सहायक। मैं एम्बुलेंस, अस्पताल के बेड और डॉक्टर अपॉइंटमेंट में आपकी सहायता कर सकती हूँ।'
-        : 'Namaste! I am Nani, your LifeLink healthcare assistant. I can help you with ambulance dispatch, hospital beds, and OPD appointments.';
+        : isHinglish
+          ? 'Namaste! Main Nani hoon, aapki LifeLink healthcare assistant. Main emergency ambulance, hospital beds, aur doctor appointments me aapki madad kar sakti hoon.'
+          : 'Namaste! I am Nani, your LifeLink healthcare assistant. I can help you with ambulance dispatch, hospital beds, and OPD appointments.';
     } else {
       reply = isHindi
         ? 'नमस्ते, मैं नानी हूँ। आप मुझसे लाइफलिंक आपातकालीन सेवाओं, अस्पताल के बेड और एम्बुलेंस के बारे में पूछ सकते हैं।'
-        : 'Namaste, I am Nani. I can guide you on LifeLink emergency dispatch, hospital bed availability, and doctor appointments.';
+        : isHinglish
+          ? 'Namaste, main Nani hoon. Aap mujhse emergency dispatch, hospital beds aur doctor appointments ke bare me pooch sakte hain.'
+          : 'Namaste, I am Nani. I can guide you on LifeLink emergency dispatch, hospital bed availability, and doctor appointments.';
     }
 
     return {
@@ -900,6 +1146,7 @@ export class LocalHeuristicOfflineProvider implements IAiAdapter {
       costMode: 'zero_cost',
       pricingNote: 'Zero-cost offline deterministic rule engine. No external API credentials required.',
       disclaimer: 'Nani is an AI assistant, not a doctor. This guidance does not replace professional medical evaluation.',
+      toolCalls,
       latencyMs: 1,
     };
   }
@@ -931,23 +1178,21 @@ export class AiProviderManager {
     if (
       process.env.NODE_ENV === 'test' &&
       !process.env.LOCAL_AI_URL &&
-      !process.env.GROQ_API_KEY &&
       process.env.NANI_PROVIDER !== 'ollama' &&
-      process.env.NANI_PROVIDER !== 'groq'
+      process.env.NANI_PROVIDER !== 'groq' &&
+      process.env.NANI_PROVIDER !== 'nvidia'
     ) {
       return 'local_fallback';
     }
 
     const mode = this.getProviderMode();
-    if (mode === 'groq') return 'groq';
+    if (mode === 'groq') return this.groqAdapter.isConfigured() ? 'groq' : 'local_fallback';
     if (mode === 'ollama') return 'ollama';
     if (mode === 'nvidia' && this.nvidiaAdapter.isConfigured()) return 'nvidia';
     if (mode === 'gemini' && this.geminiAdapter.isConfigured()) return 'gemini';
     if (mode === 'local_fallback') return 'local_fallback';
 
-    if (this.groqAdapter.isConfigured() && !this.groqAdapter.isRateLimited()) {
-      return 'groq';
-    }
+    // Auto mode defaults to local-first zero-cost operation until external AI consent is granted
     if (this.ollamaAdapter.isConfigured()) {
       return 'ollama';
     }
@@ -972,8 +1217,6 @@ export class AiProviderManager {
     if (
       process.env.NODE_ENV === 'test' &&
       !process.env.LOCAL_AI_URL &&
-      !process.env.GROQ_API_KEY &&
-      !process.env.NVIDIA_API_KEY &&
       process.env.NANI_PROVIDER !== 'ollama' &&
       process.env.NANI_PROVIDER !== 'groq' &&
       process.env.NANI_PROVIDER !== 'nvidia'
@@ -987,7 +1230,7 @@ export class AiProviderManager {
     if (mode === 'nvidia') return this.nvidiaAdapter.isConfigured();
     if (mode === 'gemini') return this.geminiAdapter.isConfigured();
     if (mode === 'local_fallback') return false;
-    return this.groqAdapter.isConfigured() || this.ollamaAdapter.isConfigured();
+    return this.ollamaAdapter.isConfigured() || this.groqAdapter.isConfigured();
   }
 
   getOllamaAdapter(): OllamaAiAdapter {
@@ -1036,33 +1279,7 @@ export class AiProviderManager {
       return await this.localFallbackProvider.healthCheck();
     }
 
-    // Auto mode: probe Groq (if configured) or Ollama
-    if (this.groqAdapter.isConfigured()) {
-      const groqHealth = await this.groqAdapter.healthCheck();
-      if (groqHealth.available) {
-        return groqHealth;
-      }
-      // If Groq is rate-limited or unavailable, check if Ollama is ready
-      const ollamaHealth = await this.ollamaAdapter.healthCheck();
-      if (ollamaHealth.available) {
-        return {
-          available: true,
-          provider: 'ollama',
-          model: ollamaHealth.model,
-          installedModels: ollamaHealth.installedModels,
-          latencyMs: ollamaHealth.latencyMs,
-          error: `Groq unavailable (${groqHealth.error || 'offline'}). Local Ollama is active.`,
-        };
-      }
-      return {
-        available: false,
-        provider: 'local_fallback',
-        model: this.localFallbackProvider.modelIdentifier,
-        error: `Both Groq (${groqHealth.error}) and Ollama (${ollamaHealth.error}) are unavailable. Deterministic safety baseline active.`,
-      };
-    }
-
-    // Auto mode with no Groq key: use Ollama
+    // Auto mode: probe local Ollama first (zero-cost privacy-first default)
     const ollamaHealth = await this.ollamaAdapter.healthCheck();
     if (ollamaHealth.available) {
       return ollamaHealth;
@@ -1072,7 +1289,7 @@ export class AiProviderManager {
       available: false,
       provider: 'local_fallback',
       model: this.localFallbackProvider.modelIdentifier,
-      error: `${ollamaHealth.error || 'Ollama offline'}. Deterministic safety baseline active.`,
+      error: `${ollamaHealth.error || 'Local Ollama offline'}. Deterministic safety baseline active.`,
     };
   }
 
@@ -1083,7 +1300,7 @@ export class AiProviderManager {
     if (
       process.env.NODE_ENV === 'test' &&
       !process.env.LOCAL_AI_URL &&
-      !process.env.GROQ_API_KEY &&
+      !options.allowExternalAi &&
       process.env.NANI_PROVIDER !== 'ollama' &&
       process.env.NANI_PROVIDER !== 'groq'
     ) {

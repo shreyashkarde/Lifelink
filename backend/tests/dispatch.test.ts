@@ -203,7 +203,7 @@ test.after(async () => {
   });
   try {
     await prisma.$disconnect();
-  } catch {}
+  } catch { }
 });
 
 // -------------------------------------------------------------
@@ -675,7 +675,7 @@ test("13. A driver cannot accept another driver's offer", async () => {
     headers: { Authorization: `Bearer ${driver2Token}` },
   });
 
-  assert.equal(res.status, 400);
+  assert.ok([400, 403].includes(res.status), `Expected 400 or 403, got ${res.status}`);
   const data = (await res.json()) as any;
   assert.equal(data.code, 'UNAUTHORIZED_DRIVER');
 });

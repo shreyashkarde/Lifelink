@@ -13,6 +13,7 @@ enum Role {
   ADMIN_HOSPITAL
   SUPER_ADMIN
   OPERATOR_ADMIN
+  DOCTOR
 }
 
 enum VerificationState {
@@ -157,6 +158,7 @@ model User {
   
   patientProfile   PatientProfile?
   driverProfile    DriverProfile?
+  doctorProfile    Doctor?         @relation("UserDoctorProfile")
   ambulance        Ambulance?
   hospital         Hospital?
   managedOperator  AmbulanceOperator?
@@ -172,12 +174,21 @@ model User {
   hospitalBookings HospitalBooking[]
   activityLogs     ActivityLog[]
   appointments     Appointment[]
+  patientConsultations ConsultationRecord[] @relation("PatientConsultations")
   emergencyContacts EmergencyContact[]
   refreshTokens    RefreshToken[]
   notifications    Notification[]    @relation("UserNotifications")
   capacityAuditLogs HospitalCapacityAuditLog[]
   emergencyHealthAccessLogs EmergencyHealthAccessLog[] @relation("PatientEmergencyAccessLogs")
   tripShares       EmergencyTripShare[] @relation("PatientTripShares")
+  disputes         VerificationDispute[] @relation("UserDisputes")
+  uploadedDocuments UploadedDocument[] @relation("UserUploadedDocuments")
+  naniSessions     NaniConversationSession[] @relation("UserNaniSessions")
+
+  @@index([role])
+  @@index([hospitalId])
+  @@index([operatorId])
+  @@index([isActive])
 }
 
 model PatientProfile {
@@ -257,6 +268,12 @@ model Ambulance {
   dispatchAttempts   DispatchAttempt[]
   emergencyTrips     EmergencyTrip[]
   emergencyRequests  EmergencyRequest[]
+  liveLocations      LiveAmbulanceLocation[]
+
+  @@index([isAvailable])
+  @@index([verificationState])
+  @@index([hospitalId])
+  @@index([operatorId])
 }
 
 model Hospital {
@@ -289,10 +306,17 @@ model Hospital {
   beds          HospitalBed[]
   bookings      HospitalBooking[]
   doctors       Doctor[]
+  doctorAffiliations HospitalDoctor[]
   appointments  Appointment[]
+  consultationRecords ConsultationRecord[]
   driverProfiles DriverProfile[]
   emergencyTrips EmergencyTrip[]
   capacityAuditLogs HospitalCapacityAuditLog[]
+  hospitalNotifications HospitalNotification[]
+
+  @@index([verificationState])
+  @@index([city])
+  @@index([locality])
 }
 
 model AmbulanceOperator {
@@ -397,6 +421,10 @@ model HospitalBed {
 
   hospital         Hospital     @relation(fields: [hospitalId], references: [id], onDelete: Cascade)
   bookings         HospitalBooking[]
+
+  @@index([hospitalId])
+  @@index([status])
+  @@index([ward])
 }
 
 model HospitalBooking {
@@ -420,6 +448,11 @@ model HospitalBooking {
   hospital       Hospital      @relation(fields: [hospitalId], references: [id], onDelete: Cascade)
   patient        User?         @relation(fields: [patientId], references: [id], onDelete: SetNull)
   assignedBed    HospitalBed?  @relation(fields: [assignedBedId], references: [id], onDelete: SetNull)
+
+  @@index([hospitalId])
+  @@index([patientId])
+  @@index([status])
+  @@index([bookingType])
 }
 
 model EmergencyRequest {
@@ -431,10 +464,15 @@ model EmergencyRequest {
   operatorId            String?
   pickupLat             Float
   pickupLng             Float
+  pickupAccuracyMeters  Float?
   pickupAddress         String?
   destinationLat        Float?
   destinationLng        Float?
   destinationAddress    String?
+  idempotencyKey        String?             @unique
+  hospitalAcknowledgedAt DateTime?
+  hospitalAcknowledgedBy String?
+  hospitalHandoverStatus String?            // "PENDING_ACKNOWLEDGEMENT", "ACKNOWLEDGED", "ARRIVED_AT_ER", "HANDOVER_COMPLETE", "ADMITTED"
   status                RequestStatus       @default(REQUESTED)
   tripType              TripType            @default(SOS)
   category              String?             // "CARDIAC", "TRAUMA", "RESPIRATORY", "PREGNANCY", "GENERAL"
@@ -443,6 +481,11 @@ model EmergencyRequest {
   etaMinutes            Int?
   assignedBay           String?             // e.g. "ER Trauma Bay 1" or "Resus Bay A"
   isDemo                Boolean             @default(false)
+  isGuest               Boolean             @default(false)
+  guestTokenHash        String?             @unique
+  guestExpiresAt        DateTime?
+  guestContactName      String?
+  guestContactPhone     String?
   createdAt             DateTime            @default(now())
   updatedAt             DateTime            @updatedAt
   completedAt           DateTime?
@@ -455,12 +498,17 @@ model EmergencyRequest {
   dispatchAttempts      DispatchAttempt[]
   trip                  EmergencyTrip?
   events                EmergencyEvent[]
+  hospitalNotifications HospitalNotification[]
   tripShares            EmergencyTripShare[]
 
   @@index([patientId])
   @@index([driverId])
   @@index([hospitalId])
+  @@index([ambulanceId])
+  @@index([operatorId])
+  @@index([hospitalHandoverStatus])
   @@index([status])
+  @@index([createdAt])
 }
 
 model ServiceArea {
@@ -649,54 +697,72 @@ enum AppointmentStatus {
 }
 
 model Doctor {
-  id              String        @id @default(uuid())
-  hospitalId      String
-  name            String
-  specialization  String
-  qualifications  String?
-  experienceYears Int?          @default(0)
-  consultationFee Float?        @default(0)
-  isActive        Boolean       @default(true)
-  unavailableDates String[]     @default([])
-  defaultSlotDuration Int?      @default(15)
-  designation     String?
-  profileUrl      String?
-  imageUrl        String?
-  sourceUrl       String?
-  sourceRetrievedAt DateTime?
-  verificationStatus String?    @default("VERIFIED_PARTNER")
-  bookingEnabled  Boolean       @default(true)
-  registrationNumber String?
-  registrationAuthority String? @default("Maharashtra Medical Council")
-  specialtiesList Json?
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
+  id                    String        @id @default(uuid())
+  userId                String?       @unique
+  hospitalId            String        @default("fac-gmch-nagpur")
+  name                  String
+  specialization        String
+  qualifications        String?
+  experienceYears       Int?          @default(0)
+  consultationFee       Float?        @default(0)
+  isActive              Boolean       @default(true)
+  unavailableDates      String[]      @default([])
+  defaultSlotDuration   Int?          @default(15)
+  designation           String?
+  profileUrl            String?
+  imageUrl              String?
+  sourceUrl             String?
+  sourceRetrievedAt     DateTime?
+  verificationStatus    String?       @default("VERIFIED_PARTNER")
+  bookingEnabled        Boolean       @default(true)
+  registrationNumber    String?
+  registrationAuthority String?       @default("Maharashtra Medical Council")
+  professionalAddress   String?
+  clinicAddress         String?
+  bio                   String?
+  languagesSpoken       String[]      @default(["English", "Hindi"])
+  consultationTypes     String[]      @default(["IN_PERSON"])
+  publiclyListedContact String?
+  dataSourceId          String?
+  lastVerifiedAt        DateTime?
+  specialtiesList       Json?
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
 
-  hospital        Hospital      @relation(fields: [hospitalId], references: [id], onDelete: Cascade)
-  slots           DoctorSlot[]
-  appointments    Appointment[]
-  affiliations    HospitalDoctor[]
+  user                  User?         @relation("UserDoctorProfile", fields: [userId], references: [id], onDelete: SetNull)
+  hospital              Hospital      @relation(fields: [hospitalId], references: [id], onDelete: Cascade)
+  slots                 DoctorSlot[]
+  appointments          Appointment[]
+  affiliations          HospitalDoctor[]
+  consultationRecords   ConsultationRecord[]
 
   @@index([hospitalId])
+  @@index([userId])
   @@index([specialization])
+  @@index([isActive])
+  @@index([bookingEnabled])
 }
 
 model HospitalDoctor {
   id                String    @id @default(uuid())
   hospitalId        String
   doctorId          String
-  affiliationStatus String    @default("AFFILIATED")
-  affiliationSource String    @default("OFFICIAL_HOSPITAL_DIRECTORY")
+  affiliationStatus String    @default("PENDING") // PENDING, APPROVED, REJECTED, SUSPENDED
+  affiliationSource String    @default("DOCTOR_REQUEST") // DOCTOR_REQUEST, HOSPITAL_INVITE, OFFICIAL_HOSPITAL_DIRECTORY
+  department        String?
+  notes             String?
   sourceUrl         String?
   lastVerifiedAt    DateTime  @default(now())
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
   doctor            Doctor    @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  hospital          Hospital  @relation(fields: [hospitalId], references: [id], onDelete: Cascade)
 
   @@unique([hospitalId, doctorId])
   @@index([hospitalId])
   @@index([doctorId])
+  @@index([affiliationStatus])
 }
 
 model DoctorSlot {
@@ -745,12 +811,57 @@ model Appointment {
   slot                  DoctorSlot        @relation(fields: [slotId], references: [id], onDelete: Cascade)
   patient               User              @relation(fields: [patientId], references: [id], onDelete: Cascade)
   auditLogs             AppointmentAuditLog[]
+  consultationRecord    ConsultationRecord?
 
   @@unique([slotId, tokenNumber])
   @@index([patientId])
   @@index([hospitalId])
   @@index([doctorId])
   @@index([status])
+}
+
+model ConsultationRecord {
+  id                    String            @id @default(uuid())
+  appointmentId         String?           @unique
+  doctorId              String
+  patientId             String
+  hospitalId            String?
+  diagnosis             String?
+  clinicalNotes         String?
+  symptoms              String?
+  vitals                Json?             // { bpSystolic, bpDiastolic, pulseRate, temperature, spo2, weightKg }
+  prescriptions         Json?             // [{ medicineName, dosage, frequency, duration, instructions }]
+  followUpDate          DateTime?
+  followUpNotes         String?
+  isEmergency           Boolean           @default(false)
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+
+  doctor                Doctor            @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  patient               User              @relation("PatientConsultations", fields: [patientId], references: [id], onDelete: Cascade)
+  hospital              Hospital?         @relation(fields: [hospitalId], references: [id], onDelete: SetNull)
+  appointment           Appointment?      @relation(fields: [appointmentId], references: [id], onDelete: SetNull)
+
+  @@index([doctorId])
+  @@index([patientId])
+  @@index([hospitalId])
+  @@index([createdAt])
+}
+
+model MedicalRecordAccessAuditLog {
+  id                    String            @id @default(uuid())
+  patientId             String
+  doctorId              String
+  recordType            String            // "PROFILE", "CONSULTATION", "EMERGENCY_DATA"
+  recordId              String?
+  action                String            // "VIEW", "CREATE", "UPDATE"
+  reason                String?
+  ipAddress             String?
+  timestamp             DateTime          @default(now())
+
+  @@index([patientId, timestamp])
+  @@index([doctorId])
+  @@index([timestamp])
 }
 
 model AppointmentAuditLog {
@@ -951,13 +1062,15 @@ model DirectoryFacility {
   alternateNames            Json?     // ["GMCH", "Government Medical College Nagpur"]
   recordType                String    @default("HOSPITAL") // HOSPITAL, AMBULANCE_PROVIDER, OFFICIAL_EMERGENCY_HELPLINE
   recordStatus              String    @default("ACTIVE")   // ACTIVE, NEEDS_VERIFICATION, INACTIVE, DUPLICATE
-  facilityType              String    // GOVERNMENT_HOSPITAL, MEDICAL_COLLEGE, PRIVATE_MULTISPECIALTY, PRIVATE_SPECIALTY, PRIMARY_HEALTH_CENTRE, COMMUNITY_HEALTH_CENTRE, RURAL_HOSPITAL, MUNICIPAL_HOSPITAL
+  facilityType              String    // GOVERNMENT_HOSPITAL, MEDICAL_COLLEGE, PRIVATE_MULTISPECIALTY, PRIVATE_SPECIALTY, PRIMARY_HEALTH_CENTRE, COMMUNITY_HEALTH_CENTRE, RURAL_HOSPITAL, MUNICIPAL_HOSPITAL, CLINIC, NURSING_HOME, DENTAL_CLINIC, DIAGNOSTIC_LAB, BLOOD_BANK, PHYSIOTHERAPY_CENTRE
   ownership                 String    // GOVERNMENT_STATE, GOVERNMENT_CENTRAL, MUNICIPAL, PRIVATE_TRUST, PRIVATE_CORPORATE, UNKNOWN
+  registrationNumber        String?
   contactNumber             String
   rawContactNumber          String?
   alternateNumber           String?
   address                   String
   locality                  String?
+  village                   String?
   tehsil                    String?   @default("Nagpur Urban")
   coverageGroup             String?   @default("NAGPUR_CITY") // NAGPUR_CITY, NAGPUR_DISTRICT_RURAL
   city                      String    @default("Nagpur")
@@ -975,14 +1088,18 @@ model DirectoryFacility {
   publicEmail               String?
   specialties               Json?
   emergencyServicesClaimed  Boolean   @default(false)
+  dataSourceId              String?
+  sourceRecordId            String?
   sourceUrl                 String
-  sourceType                String?   // OFFICIAL_GOVERNMENT_PORTAL, COMMERCIAL_DIRECTORY_LISTING, HOSPITAL_OFFICIAL_WEBSITE, EMERGENCY_SERVICES_DIRECTORY
+  sourceType                String?   // OFFICIAL_GOVERNMENT_PORTAL, COMMERCIAL_DIRECTORY_LISTING, HOSPITAL_OFFICIAL_WEBSITE, EMERGENCY_SERVICES_DIRECTORY, OPEN_DATA_OSM
   sourceRetrievedAt         DateTime? @default(now())
+  license                   String?
+  permittedUsage            String?
   dataProvenance            String?   // Audit notes describing data source & limitations
   dataConfidence            String?   @default("DIRECTORY_LISTED") // GOVERNMENT_CONFIRMED, OFFICIAL_PROVIDER_PUBLISHED, DIRECTORY_LISTED, CONTACT_CONFIRMED, UNVERIFIED
   lastCheckedAt             DateTime? @default(now())
   lastVerifiedAt            DateTime  @default(now())
-  verificationStatus        String    @default("UNVERIFIED") // VERIFIED, PENDING_REVIEW, FLAGGED, OUTDATED
+  verificationStatus        String    @default("IMPORTED_SOURCE_FOUND") // IMPORTED_SOURCE_FOUND, PENDING_VERIFICATION, VERIFIED, INCOMPLETE, DUPLICATE_REVIEW, REJECTED, OUTDATED
   contactVerificationStatus String    @default("NEEDS_VERIFICATION") // VERIFIED, NEEDS_VERIFICATION, UNVERIFIED, SUSPECT
   lastContactVerifiedAt     DateTime?
   linkStatus                String    @default("UNLINKED")   // UNLINKED, CLAIM_PENDING, LINKED_PARTNER
@@ -999,6 +1116,7 @@ model DirectoryFacility {
   updatedAt                 DateTime  @updatedAt
 
   @@index([city, district])
+  @@index([district, tehsil])
   @@index([facilityType])
   @@index([recordType])
   @@index([recordStatus])
@@ -1007,6 +1125,8 @@ model DirectoryFacility {
   @@index([onboardingStatus])
   @@index([coverageGroup])
   @@index([tehsil])
+  @@index([dataSourceId])
+  @@index([sourceRecordId])
 }
 
 model DirectoryAmbulanceService {
@@ -1023,6 +1143,7 @@ model DirectoryAmbulanceService {
   address                             String?
   businessAddress                     String?
   locality                            String?
+  village                             String?
   tehsil                              String?   @default("Nagpur Urban")
   coverageGroup                       String?   @default("NAGPUR_CITY") // NAGPUR_CITY, NAGPUR_DISTRICT_RURAL
   city                                String    @default("Nagpur")
@@ -1038,14 +1159,17 @@ model DirectoryAmbulanceService {
   coordinateQuality                   String?   // EXACT_ROOFTOP, LOCALITY_APPROXIMATE, UNVERIFIED
   website                             String?
   fleetDescription                    String?
+  dataSourceId                        String?
+  sourceRecordId                      String?
   sourceUrl                           String
-  sourceType                          String?   // OFFICIAL_GOVERNMENT_PORTAL, COMMERCIAL_DIRECTORY_LISTING, EMERGENCY_SERVICES_DIRECTORY
+  sourceType                          String?   // OFFICIAL_GOVERNMENT_PORTAL, COMMERCIAL_DIRECTORY_LISTING, EMERGENCY_SERVICES_DIRECTORY, OPEN_DATA_OSM
   sourceRetrievedAt                   DateTime? @default(now())
+  license                             String?
   dataProvenance                      String?   // Audit notes describing data source & limitations
   dataConfidence                      String?   @default("DIRECTORY_LISTED") // GOVERNMENT_CONFIRMED, OFFICIAL_PROVIDER_PUBLISHED, DIRECTORY_LISTED, CONTACT_CONFIRMED, UNVERIFIED
   lastCheckedAt                       DateTime? @default(now())
   lastVerifiedAt                      DateTime  @default(now())
-  verificationStatus                  String    @default("UNVERIFIED") // VERIFIED, PENDING_REVIEW, FLAGGED
+  verificationStatus                  String    @default("IMPORTED_SOURCE_FOUND") // IMPORTED_SOURCE_FOUND, PENDING_VERIFICATION, VERIFIED, DUPLICATE_REVIEW, REJECTED
   contactVerificationStatus           String    @default("NEEDS_VERIFICATION") // VERIFIED, NEEDS_VERIFICATION, UNVERIFIED, SUSPECT
   lastContactVerifiedAt               DateTime?
   linkStatus                          String    @default("UNLINKED")   // UNLINKED, CLAIM_PENDING, LINKED_PARTNER
@@ -1062,6 +1186,7 @@ model DirectoryAmbulanceService {
   updatedAt                           DateTime  @updatedAt
 
   @@index([city, district])
+  @@index([district, tehsil])
   @@index([operatorType])
   @@index([recordType])
   @@index([coverageGroup])
@@ -1069,6 +1194,94 @@ model DirectoryAmbulanceService {
   @@index([recordStatus])
   @@index([verificationStatus])
   @@index([onboardingStatus])
+}
+
+model DataSource {
+  id               String               @id @default(uuid())
+  sourceKey        String               @unique
+  sourceName       String
+  sourceUrl        String
+  sourceType       String
+  license          String
+  permittedUsage   String?
+  retrievalDate    DateTime?
+  sourceUpdateDate DateTime?
+  updateFrequency  String?
+  ingestionStatus  String               @default("IDLE") // IDLE, ACTIVE, PARTIAL, FAILED
+  recordsDiscovered Int                 @default(0)
+  recordsImported  Int                  @default(0)
+  lastError        String?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  importLogs       DirectoryImportLog[]
+
+  @@index([sourceType])
+  @@index([ingestionStatus])
+}
+
+model DirectoryImportLog {
+  id                String      @id @default(uuid())
+  sourceId          String
+  sourceName        String?
+  entityType        String      @default("FACILITY") // FACILITY, DOCTOR, AMBULANCE_PROVIDER, MULTI
+  importedCount     Int         @default(0)
+  updatedCount      Int         @default(0)
+  duplicateCount    Int         @default(0)
+  rejectedCount     Int         @default(0)
+  errorDetails      Json?
+  status            String      @default("COMPLETED") // RUNNING, COMPLETED, PARTIAL, FAILED
+  triggeredBy       String?
+  importStartedAt   DateTime    @default(now())
+  importCompletedAt DateTime?
+
+  source            DataSource  @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([sourceId])
+  @@index([status])
+  @@index([importStartedAt])
+}
+
+model HospitalNotification {
+  id               String           @id @default(uuid())
+  hospitalId       String
+  requestId        String
+  eventType        String           // "EMERGENCY_ROUTED", "DRIVER_ASSIGNED", "PATIENT_PICKED_UP", "ARRIVING_AT_ER"
+  severity         String           @default("HIGH") // "CRITICAL", "HIGH", "NORMAL"
+  title            String
+  message          String
+  status           String           @default("UNACKNOWLEDGED") // "UNACKNOWLEDGED", "ACKNOWLEDGED", "COMPLETED", "CANCELLED"
+  acknowledgedById String?
+  acknowledgedAt   DateTime?
+  handoverStatus   String?          // "PENDING", "ARRIVED_AT_ER", "HANDOVER_COMPLETE", "ADMITTED"
+  metadata         String?
+  isDemo           Boolean          @default(false)
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  hospital         Hospital         @relation(fields: [hospitalId], references: [id], onDelete: Cascade)
+  request          EmergencyRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+
+  @@index([hospitalId, status])
+  @@index([requestId])
+  @@index([createdAt])
+}
+
+model LiveAmbulanceLocation {
+  id             String    @id @default(uuid())
+  vehicleId      String
+  tripId         String?
+  latitude       Float
+  longitude      Float
+  gpsAccuracy    Float?
+  speedKmH       Float?
+  movementStatus String?
+  recordedAt     DateTime  @default(now())
+
+  vehicle        Ambulance @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+
+  @@index([vehicleId, recordedAt])
+  @@index([tripId, recordedAt])
 }
 
 model DirectoryReviewIssue {
@@ -1199,6 +1412,102 @@ model PilotActivationChecklist {
   @@index([activationStatus])
   @@index([serviceAreaId])
 }
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED
+  REJECTED
+}
+
+model VerificationDispute {
+  id                  String         @id @default(uuid())
+  entityType          String         // "HOSPITAL" | "DOCTOR" | "AMBULANCE_OPERATOR"
+  entityId            String
+  applicantId         String
+  reason              String
+  evidenceDocuments   Json?          // Array of document URLs or reference strings
+  status              DisputeStatus  @default(OPEN)
+  resolutionNotes     String?
+  resolvedBy          String?
+  resolvedAt          DateTime?
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  applicant           User           @relation("UserDisputes", fields: [applicantId], references: [id], onDelete: Cascade)
+
+  @@index([entityType, entityId])
+  @@index([applicantId])
+  @@index([status])
+}
+
+model UploadedDocument {
+  id                 String    @id @default(uuid())
+  filename           String    @unique
+  originalName       String
+  mimeType           String
+  sizeBytes          Int
+  storageProvider    String    @default("LOCAL_DISK") // "SUPABASE_STORAGE" | "LOCAL_DISK"
+  storageBucket      String?
+  storageKey         String
+  fileUrl            String
+  uploadedByUserId   String
+  uploadedByUserRole String
+  hospitalId         String?
+  operatorId         String?
+  category           String?
+  deletedAt          DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  uploadedBy         User      @relation("UserUploadedDocuments", fields: [uploadedByUserId], references: [id], onDelete: Cascade)
+
+  @@index([uploadedByUserId])
+  @@index([hospitalId])
+  @@index([operatorId])
+  @@index([deletedAt])
+}
+
+model NaniConversationSession {
+  id           String                    @id @default(uuid())
+  sessionId    String                    @unique
+  userId       String?
+  lastActiveAt DateTime                  @default(now())
+  expiresAt    DateTime?
+  clearedAt    DateTime?
+  createdAt    DateTime                  @default(now())
+  updatedAt    DateTime                  @updatedAt
+
+  user         User?                     @relation("UserNaniSessions", fields: [userId], references: [id], onDelete: Cascade)
+  messages     NaniConversationMessage[]
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@index([lastActiveAt])
+}
+
+model NaniConversationMessage {
+  id                  String                  @id @default(uuid())
+  sessionId           String
+  userId              String?
+  sender              String
+  text                String
+  sanitizedPrompt     String?
+  language            String?
+  provider            String?
+  isEmergency         Boolean                 @default(false)
+  toolCall            Json?
+  followUpSuggestions Json?
+  actionLinks         Json?
+  timestamp           DateTime                @default(now())
+
+  session             NaniConversationSession @relation(fields: [sessionId], references: [sessionId], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([userId])
+  @@index([timestamp])
+}
+
 
 
 

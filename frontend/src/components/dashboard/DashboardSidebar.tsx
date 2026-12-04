@@ -13,6 +13,8 @@ import {
   Settings,
   ChevronRight,
 } from 'lucide-react';
+import { type SupportedLanguage } from '../../utils/localization';
+import { getSettingsCopy } from '../../utils/settingsI18n';
 
 export type DashboardTab =
   | 'HOME'
@@ -33,6 +35,7 @@ interface DashboardSidebarProps {
   userName: string;
   userRole?: string;
   unreadNotifications?: number;
+  lang?: SupportedLanguage;
 }
 
 export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
@@ -40,20 +43,22 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
   onSelectTab,
   userName,
   userRole = 'PATIENT',
-  unreadNotifications = 3,
+  unreadNotifications = 0,
+  lang = 'en',
 }) => {
+  const nav = getSettingsCopy(lang).nav;
   const navItems = [
-    { id: 'HOME' as DashboardTab, label: 'Home', icon: Home, accent: 'text-teal-600 dark:text-teal-400' },
-    { id: 'SOS' as DashboardTab, label: 'Emergency SOS', icon: ShieldAlert, accent: 'text-rose-500', isEmergency: true },
-    { id: 'DIRECTORY' as DashboardTab, label: 'Find Hospitals', icon: Building2, accent: 'text-emerald-500' },
-    { id: 'APPOINTMENTS' as DashboardTab, label: 'Book Doctor', icon: CalendarCheck, accent: 'text-blue-500' },
-    { id: 'HOSPITAL_BEDS' as DashboardTab, label: 'Available Beds', icon: Bed, accent: 'text-indigo-500' },
-    { id: 'PROFILE' as DashboardTab, label: 'Medical Profile', icon: User, accent: 'text-teal-600 dark:text-teal-400' },
-    { id: 'HISTORY' as DashboardTab, label: 'Ride & Ambulance', icon: Truck, accent: 'text-amber-500' },
-    { id: 'NANI' as DashboardTab, label: 'NANI Assistant', icon: Sparkles, accent: 'text-teal-600 dark:text-teal-400', isAi: true },
-    { id: 'NOTIFICATIONS' as DashboardTab, label: 'Notifications', icon: Bell, badge: unreadNotifications, accent: 'text-slate-500' },
-    { id: 'HEALTH_METRICS' as DashboardTab, label: 'Health Records', icon: Activity, accent: 'text-rose-500' },
-    { id: 'SETTINGS' as DashboardTab, label: 'Settings', icon: Settings, accent: 'text-slate-400' },
+    { id: 'HOME' as DashboardTab, label: nav.home, icon: Home, accent: 'text-teal-600 dark:text-teal-400' },
+    { id: 'SOS' as DashboardTab, label: nav.sos, icon: ShieldAlert, accent: 'text-rose-500', isEmergency: true },
+    { id: 'DIRECTORY' as DashboardTab, label: nav.directory, icon: Building2, accent: 'text-emerald-500' },
+    { id: 'APPOINTMENTS' as DashboardTab, label: nav.appointments, icon: CalendarCheck, accent: 'text-blue-500' },
+    { id: 'HOSPITAL_BEDS' as DashboardTab, label: nav.beds, icon: Bed, accent: 'text-indigo-500' },
+    { id: 'PROFILE' as DashboardTab, label: nav.profile, icon: User, accent: 'text-teal-600 dark:text-teal-400' },
+    { id: 'HISTORY' as DashboardTab, label: nav.history, icon: Truck, accent: 'text-amber-500' },
+    { id: 'NANI' as DashboardTab, label: nav.nani, icon: Sparkles, accent: 'text-teal-600 dark:text-teal-400', isAi: true },
+    { id: 'NOTIFICATIONS' as DashboardTab, label: nav.notifications, icon: Bell, badge: unreadNotifications, accent: 'text-slate-500' },
+    { id: 'HEALTH_METRICS' as DashboardTab, label: nav.healthRecords, icon: Activity, accent: 'text-rose-500' },
+    { id: 'SETTINGS' as DashboardTab, label: nav.settings, icon: Settings, accent: 'text-slate-400' },
   ];
 
   const userInitial = userName ? userName.charAt(0).toUpperCase() : 'P';
@@ -131,7 +136,7 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
             <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate group-hover:text-teal-600 dark:group-hover:text-teal-400 transition-colors">
               {userName || 'Patient'}
             </p>
-            <p className="text-[10px] text-slate-400 dark:text-slate-500 font-medium">View Profile</p>
+            <p className="text-[10px] text-slate-400 dark:text-slate-500 font-medium">{nav.viewProfile}</p>
           </div>
         </div>
         <ChevronRight className="w-4 h-4 text-slate-400 group-hover:translate-x-0.5 transition-transform shrink-0" />

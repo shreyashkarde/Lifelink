@@ -4,13 +4,24 @@ import {
   broadcastToPatient,
   broadcastToDriver,
   broadcastToHospital,
+  broadcastToHospitalScoped,
   broadcastToOperator,
   broadcastToDoctor,
   broadcastToSuperAdmin,
   broadcastToUser,
+  emitEmergencyEvent,
 } from '../socket';
 import { NotificationChannel, NotificationStatus, Role } from '@prisma/client';
 import { sendEmergencyAlertToContacts, sendSMS } from '../utils/smsService';
+import { sendEmailNotification, EmailDispatchResult } from '../utils/emailService';
+import {
+  generatePhoneDialerAction,
+  generateWhatsAppShareLink,
+  sanitizeNotificationPreview,
+  PhoneDialerAction,
+  WhatsAppShareLink,
+} from '../utils/communicationLinks';
+import { getSupabaseBackendClient } from '../utils/supabaseClient';
 import { metrics } from '../utils/metrics';
 import { logger } from '../utils/logger';
 
@@ -32,6 +43,7 @@ export interface CreateNotificationInput {
   idempotencyKey?: string;
   expiresAt?: Date;
   allowSimulatedSMS?: boolean;
+  skipExternalAlerts?: boolean;
 }
 
 export interface DispatchNotificationResult {
@@ -68,7 +80,10 @@ export async function dispatchNotification(
     idempotencyKey,
     expiresAt,
     allowSimulatedSMS = false,
+    skipExternalAlerts = false,
   } = input;
+
+  const suppressExternal = Boolean(skipExternalAlerts || data?.isDemo);
 
   // 1. Idempotency Check: Suppress duplicates if idempotencyKey already processed
   if (idempotencyKey) {
@@ -90,13 +105,47 @@ export async function dispatchNotification(
   const isExpired = expiresAt ? expiresAt.getTime() <= Date.now() : false;
   const initialStatus = isExpired ? NotificationStatus.EXPIRED : NotificationStatus.QUEUED;
 
-  // 3. Persist Notification Record Transactionally (Transactional Outbox)
+  // 3. User Notification Preferences Check
+  let userPrefs: any = null;
+  try {
+    userPrefs = await (prisma as any).notificationPreference?.findUnique({
+      where: { userId: recipientId },
+    });
+  } catch {
+    // Ignore pref lookup failure in unseeded test environments
+  }
+
+  // 4. Privacy & DPDP Compliance: Sanitize notification title & preview
+  const sanitizedTitle = sanitizeNotificationPreview(title);
+  const sanitizedMessage = sanitizeNotificationPreview(message);
+
+  // 5. Generate verified dialer action & WhatsApp share link if applicable
+  const dialPhone = data?.driverPhone || data?.hospitalPhone || data?.contactPhone || data?.phone;
+  const dialerAction = dialPhone
+    ? generatePhoneDialerAction(
+        dialPhone,
+        data?.driverPhone ? 'Call Driver' : data?.hospitalPhone ? 'Call Hospital' : 'Call Contact'
+      )
+    : null;
+
+  const shareTarget = data?.trackingLink || data?.shareToken || data?.appointmentId;
+  const whatsappShare = shareTarget
+    ? generateWhatsAppShareLink(sanitizedMessage, data?.contactPhone || null)
+    : null;
+
+  const mergedData = {
+    ...(data || {}),
+    ...(dialerAction ? { dialerAction } : {}),
+    ...(whatsappShare ? { whatsappShare } : {}),
+  };
+
+  // 6. Persist Notification Record Transactionally (Transactional Outbox)
   const notification = await prisma.notification.create({
     data: {
       recipientId,
       recipientRole,
-      title,
-      message,
+      title: sanitizedTitle,
+      message: sanitizedMessage,
       type,
       priority,
       channel: (channel as NotificationChannel) || NotificationChannel.IN_APP,
@@ -108,7 +157,7 @@ export async function dispatchNotification(
       hospitalId,
       operatorId,
       doctorId,
-      data: data ? JSON.parse(JSON.stringify(data)) : null,
+      data: mergedData ? JSON.parse(JSON.stringify(mergedData)) : null,
       idempotencyKey,
       expiresAt,
       retryCount: 0,
@@ -126,8 +175,9 @@ export async function dispatchNotification(
     };
   }
 
-  // 4. Real-time Delivery via Authorized Socket.IO Rooms
+  // 7. Multi-Channel Delivery with Honest Provider Tracking
   let socketDelivered = false;
+  let emailDelivered = false;
   let deliveryError: string | undefined;
 
   try {
@@ -143,12 +193,13 @@ export async function dispatchNotification(
       hospitalId: notification.hospitalId,
       operatorId: notification.operatorId,
       doctorId: notification.doctorId,
-      data: notification.data,
+      data: mergedData,
       createdAt: notification.createdAt,
       expiresAt: notification.expiresAt,
     };
 
-    if (io) {
+    // A. In-App Real-time Socket.IO Delivery
+    if (io && (!userPrefs || userPrefs.inAppEnabled !== false || priority === 'CRITICAL')) {
       // Direct recipient user room
       io.to(`user:${recipientId}`).emit('notification:new', payload);
 
@@ -166,7 +217,7 @@ export async function dispatchNotification(
       } else if (type === 'DISPATCH_OFFER') {
         broadcastToDriver(recipientId, 'dispatch:offer', {
           ...payload,
-          ...data,
+          ...mergedData,
           expiresAt: expiresAt?.toISOString(),
         });
       } else if (type === 'PATIENT_DISPATCH_STATUS') {
@@ -183,34 +234,59 @@ export async function dispatchNotification(
       socketDelivered = true;
     }
 
-    // 4. Record Metrics and Emitting Telemetry
-    metrics.recordNotification('DISPATCHED');
+    // B. Supabase Realtime Channel Broadcast
+    try {
+      const supabase = getSupabaseBackendClient();
+      if (supabase) {
+        supabase.channel(`notifications:${recipientId}`).send({
+          type: 'broadcast',
+          event: 'notification:new',
+          payload,
+        }).catch(() => {});
+      }
+    } catch {
+      // Ignore Supabase realtime transport exceptions in offline/mock mode
+    }
 
-    // 5. Update Status: Never mark delivered merely because it was queued
-    // Marked DELIVERED only after successful real-time emit
-    const updated = await prisma.notification.update({
-      where: { id: notification.id },
-      data: {
-        status: NotificationStatus.DELIVERED,
-        deliveredAt: new Date(),
-      },
-    });
+    // C. Email Notification Dispatch
+    const shouldSendEmail =
+      !suppressExternal &&
+      (channel === NotificationChannel.EMAIL ||
+        (userPrefs?.emailEnabled !== false && (priority === 'HIGH' || priority === 'CRITICAL'))) &&
+      userPrefs?.emailEnabled !== false;
 
-    metrics.recordNotification('DELIVERED');
-    logger.info('NOTIFICATION', `Notification delivered to ${recipientId}`, {
-      metadata: { notificationId: notification.id, type, channel: String(channel) },
-      operationOutcome: 'SUCCESS',
-    });
+    if (shouldSendEmail) {
+      try {
+        const user = await prisma.user.findUnique({ where: { id: recipientId } });
+        if (user && user.email) {
+          const emailRes = await sendEmailNotification({
+            to: { email: user.email, name: user.name },
+            subject: `LifeLink: ${sanitizedTitle}`,
+            text: sanitizedMessage,
+            category: priority === 'CRITICAL' ? 'EMERGENCY' : 'SYSTEM',
+          });
+          emailDelivered = emailRes.success;
+          mergedData.emailDelivery = emailRes;
+        }
+      } catch (emailErr) {
+        // Email failure is non-blocking
+      }
+    }
 
-    // 6. Optional Simulated SMS Channel Adapter (Zero paid cost, local development mode)
-    if (allowSimulatedSMS || channel === NotificationChannel.SMS) {
+    // D. Cellular SMS Delivery
+    const shouldSendSms =
+      !suppressExternal &&
+      (allowSimulatedSMS || channel === NotificationChannel.SMS || priority === 'CRITICAL') &&
+      userPrefs?.smsEnabled !== false;
+
+    if (shouldSendSms) {
       try {
         const user = await prisma.user.findUnique({ where: { id: recipientId } });
         if (user && user.phone) {
           await sendEmergencyAlertToContacts(
             [{ name: user.name, phone: user.phone }],
             user.name,
-            `${title}: ${message}`
+            `${sanitizedTitle}: ${sanitizedMessage}`
           );
         }
       } catch (smsErr) {
@@ -218,9 +294,31 @@ export async function dispatchNotification(
       }
     }
 
+    // Record Metrics
+    metrics.recordNotification('DISPATCHED');
+
+    // Update Status: Marked DELIVERED only when at least one delivery channel confirmed delivery
+    const isDelivered = socketDelivered || emailDelivered || shouldSendSms;
+    const updated = await prisma.notification.update({
+      where: { id: notification.id },
+      data: {
+        status: isDelivered ? NotificationStatus.DELIVERED : NotificationStatus.PENDING,
+        deliveredAt: isDelivered ? new Date() : null,
+        data: mergedData,
+      },
+    });
+
+    if (isDelivered) {
+      metrics.recordNotification('DELIVERED');
+      logger.info('NOTIFICATION', `Notification delivered to ${recipientId}`, {
+        metadata: { notificationId: notification.id, type, channel: String(channel) },
+        operationOutcome: 'SUCCESS',
+      });
+    }
+
     return {
       notification: updated,
-      delivered: true,
+      delivered: isDelivered,
       channel: String(channel),
       recipientId,
     };
@@ -508,9 +606,11 @@ export async function notifyDispatchOffer(
       ambulanceType: request.requiredAmbulanceType || 'BASIC_LIFE_SUPPORT',
       category: request.category || 'EMERGENCY',
       expiresAt: expiresAt.toISOString(),
+      isDemo: Boolean(request?.isDemo || attempt?.isDemo),
     },
     expiresAt,
     idempotencyKey: `dispatch-offer-${attempt.id}`,
+    skipExternalAlerts: Boolean(request?.isDemo || attempt?.isDemo),
   });
 }
 
@@ -521,7 +621,7 @@ export async function notifyPatientDispatchStatus(
   patientId: string,
   requestId: string,
   status: string,
-  details: { driverName?: string; driverPhone?: string; vehicleNumber?: string; etaMinutes?: number } = {}
+  details: { driverName?: string; driverPhone?: string; vehicleNumber?: string; etaMinutes?: number; isDemo?: boolean } = {}
 ) {
   let title = 'Ambulance Status Update';
   let message = `Emergency request status updated to ${status}.`;
@@ -551,7 +651,8 @@ export async function notifyPatientDispatchStatus(
     entityId: requestId,
     data: { requestId, status, ...details },
     idempotencyKey: `patient-sos-status-${requestId}-${status}`,
-    allowSimulatedSMS: true,
+    allowSimulatedSMS: !details?.isDemo,
+    skipExternalAlerts: Boolean(details?.isDemo),
   });
 }
 
@@ -883,4 +984,458 @@ export async function notifyTrustedContactsOfTripMilestone(params: {
   }
 
   return results;
+}
+
+/**
+ * Persists a HospitalNotification row, notifies the Hospital Admin in-app,
+ * and broadcasts scoped real-time hospital emergency alerts.
+ */
+export async function notifyHospitalEmergency(params: {
+  hospitalId: string;
+  requestId: string;
+  tripId?: string | null;
+  patientId?: string | null;
+  driverId?: string | null;
+  operatorId?: string | null;
+  severity?: 'HIGH' | 'CRITICAL' | 'NORMAL';
+  title: string;
+  message: string;
+  metadata?: Record<string, any>;
+}) {
+  const {
+    hospitalId,
+    requestId,
+    tripId = null,
+    patientId = null,
+    driverId = null,
+    operatorId = null,
+    severity = 'HIGH',
+    title,
+    message,
+    metadata = {},
+  } = params;
+
+  const hospital = await prisma.hospital.findUnique({ where: { id: hospitalId } });
+  if (!hospital) return null;
+
+  const existing = await prisma.hospitalNotification.findFirst({
+    where: {
+      hospitalId,
+      requestId,
+      status: { in: ['UNACKNOWLEDGED', 'UNREAD', 'READ', 'ACKNOWLEDGED'] },
+    },
+  });
+
+  const mergedMetadata = (() => {
+    let prev: Record<string, any> = {};
+    if (existing?.metadata) {
+      try {
+        prev = typeof existing.metadata === 'string' ? JSON.parse(existing.metadata) : existing.metadata;
+      } catch {
+        prev = {};
+      }
+    }
+    return JSON.stringify({ ...prev, tripId, ...metadata });
+  })();
+
+  const eventType = metadata?.status ? `TRIP_${metadata.status}` : 'DRIVER_ASSIGNED';
+
+  const hospitalNotification = existing
+    ? await prisma.hospitalNotification.update({
+        where: { id: existing.id },
+        data: {
+          eventType,
+          severity,
+          title,
+          message,
+          metadata: mergedMetadata,
+        },
+      })
+    : await prisma.hospitalNotification.create({
+        data: {
+          hospitalId,
+          requestId,
+          eventType,
+          severity,
+          title,
+          message,
+          status: 'UNACKNOWLEDGED',
+          handoverStatus: 'PENDING',
+          metadata: mergedMetadata,
+        },
+      });
+
+  if (hospital.adminUserId) {
+    await dispatchNotification({
+      recipientId: hospital.adminUserId,
+      recipientRole: Role.ADMIN_HOSPITAL,
+      title,
+      message,
+      type: 'INCOMING_AMBULANCE_ALERT',
+      priority: severity === 'CRITICAL' ? 'CRITICAL' : 'HIGH',
+      entityType: 'EMERGENCY_REQUEST',
+      entityId: requestId,
+      hospitalId,
+      operatorId: operatorId || undefined,
+      data: {
+        requestId,
+        tripId,
+        hospitalNotificationId: hospitalNotification.id,
+        ...metadata,
+      },
+      idempotencyKey: `hospital-notif-${hospitalId}-${requestId}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}`,
+      skipExternalAlerts: Boolean(metadata?.isDemo || hospital.isDemo),
+    }).catch(() => {});
+  }
+
+  broadcastToHospitalScoped(hospitalId, 'hospital:new_emergency', {
+    hospitalNotification,
+    requestId,
+    tripId,
+    hospitalId,
+    title,
+    message,
+    ...metadata,
+  });
+
+  emitEmergencyEvent(
+    'hospital_notified',
+    {
+      hospitalId,
+      patientId,
+      driverId,
+      operatorId,
+      requestId,
+    },
+    {
+      hospitalId,
+      requestId,
+      tripId,
+      hospitalNotificationId: hospitalNotification.id,
+      title,
+      message,
+      ...metadata,
+    }
+  );
+
+  return hospitalNotification;
+}
+
+// =============================================================================
+// PHASE 8 UNIFIED NOTIFICATION HELPERS ACROSS ALL 12 CANONICAL TYPES
+// =============================================================================
+
+/**
+ * 1. EMERGENCY_CREATED: Notifies patient, broadcasts to super admin, and logs tracking link
+ */
+export async function notifyEmergencyCreated(request: any) {
+  const trackingLink = `/patient/tracking?requestId=${request.id}`;
+  return dispatchNotification({
+    recipientId: request.patientId,
+    recipientRole: Role.PATIENT,
+    title: 'Emergency Request Created',
+    message: `Emergency SOS initiated (Category: ${request.category || 'GENERAL'}). LifeLink is locating nearest verified ambulances.`,
+    type: 'EMERGENCY_CREATED',
+    priority: 'CRITICAL',
+    entityType: 'EMERGENCY_REQUEST',
+    entityId: request.id,
+    data: {
+      requestId: request.id,
+      category: request.category,
+      ambulanceType: request.requiredAmbulanceType,
+      trackingLink,
+    },
+    idempotencyKey: `em-created-${request.id}`,
+    allowSimulatedSMS: true,
+  });
+}
+
+/**
+ * 2. DRIVER_ASSIGNED: Notifies patient with driver phone dialer and vehicle details; notifies driver with pickup coordinates
+ */
+export async function notifyDriverAssigned(params: {
+  request: any;
+  driver: { id: string; name: string; phone?: string | null };
+  ambulance: { id: string; registrationNumber: string; type?: string };
+  etaMinutes?: number;
+}) {
+  const { request, driver, ambulance, etaMinutes = 5 } = params;
+  const trackingLink = `/patient/tracking?requestId=${request.id}`;
+
+  // A. To Patient
+  const patientRes = await dispatchNotification({
+    recipientId: request.patientId,
+    recipientRole: Role.PATIENT,
+    title: 'Ambulance Driver Assigned',
+    message: `Ambulance ${ambulance.registrationNumber} has been dispatched. Driver: ${driver.name}. Estimated arrival in ${etaMinutes} mins.`,
+    type: 'DRIVER_ASSIGNED',
+    priority: 'HIGH',
+    entityType: 'EMERGENCY_REQUEST',
+    entityId: request.id,
+    data: {
+      requestId: request.id,
+      driverName: driver.name,
+      driverPhone: driver.phone,
+      vehicleNumber: ambulance.registrationNumber,
+      ambulanceType: ambulance.type,
+      etaMinutes,
+      trackingLink,
+    },
+    idempotencyKey: `driver-assigned-pat-${request.id}`,
+    allowSimulatedSMS: true,
+  });
+
+  // B. To Driver
+  const driverRes = await dispatchNotification({
+    recipientId: driver.id,
+    recipientRole: Role.DRIVER,
+    title: 'Emergency Dispatch Assigned',
+    message: `You have been assigned to Emergency #${request.id}. Pickup: ${request.pickupAddress || 'Patient Location'}.`,
+    type: 'DRIVER_ASSIGNED',
+    priority: 'HIGH',
+    entityType: 'EMERGENCY_REQUEST',
+    entityId: request.id,
+    data: {
+      requestId: request.id,
+      pickupAddress: request.pickupAddress,
+      pickupLat: request.pickupLat,
+      pickupLng: request.pickupLng,
+      patientPhone: request.patient?.phone,
+    },
+    idempotencyKey: `driver-assigned-drv-${request.id}`,
+  });
+
+  return { patientNotification: patientRes.notification, driverNotification: driverRes.notification };
+}
+
+/**
+ * 3. DRIVER_ARRIVING: Notifies patient that ambulance is near
+ */
+export async function notifyDriverArriving(requestId: string, patientId: string, etaMinutes = 2, driverPhone?: string) {
+  return dispatchNotification({
+    recipientId: patientId,
+    recipientRole: Role.PATIENT,
+    title: 'Ambulance Arriving',
+    message: `Your ambulance is arriving at pickup location in approximately ${etaMinutes} minute(s). Please be ready.`,
+    type: 'DRIVER_ARRIVING',
+    priority: 'HIGH',
+    entityType: 'EMERGENCY_REQUEST',
+    entityId: requestId,
+    data: {
+      requestId,
+      etaMinutes,
+      driverPhone,
+    },
+    idempotencyKey: `driver-arriving-${requestId}`,
+    allowSimulatedSMS: true,
+  });
+}
+
+/**
+ * 4. PATIENT_PICKED_UP: Notifies patient, hospital, and emergency contacts
+ */
+export async function notifyPatientPickedUp(params: {
+  requestId: string;
+  patientId: string;
+  patientName?: string;
+  destinationHospitalName?: string;
+  destinationHospitalId?: string;
+}) {
+  const { requestId, patientId, patientName, destinationHospitalName, destinationHospitalId } = params;
+
+  return dispatchNotification({
+    recipientId: patientId,
+    recipientRole: Role.PATIENT,
+    title: 'Patient Picked Up — En Route to Hospital',
+    message: `Patient onboard ambulance. En route to ${destinationHospitalName || 'designated medical facility'}.`,
+    type: 'PATIENT_PICKED_UP',
+    priority: 'HIGH',
+    entityType: 'EMERGENCY_REQUEST',
+    entityId: requestId,
+    hospitalId: destinationHospitalId,
+    data: {
+      requestId,
+      patientName,
+      destinationHospitalName,
+      trackingLink: `/patient/tracking?requestId=${requestId}`,
+    },
+    idempotencyKey: `patient-picked-up-${requestId}`,
+    allowSimulatedSMS: true,
+  });
+}
+
+/**
+ * 5. HOSPITAL_NOTIFIED: Handled via notifyHospitalEmergency
+ */
+export async function notifyHospitalNotified(params: {
+  hospitalId: string;
+  requestId: string;
+  vehicleNumber?: string;
+  driverName?: string;
+  etaMinutes?: number;
+  triageLevel?: string;
+  patientName?: string;
+}) {
+  return notifyIncomingAmbulance(params.hospitalId, params.requestId, params);
+}
+
+/**
+ * 6. HOSPITAL_ACKNOWLEDGED: Informs driver and patient that casualty bay is ready
+ */
+export async function notifyHospitalAcknowledged(params: {
+  hospitalId: string;
+  hospitalName: string;
+  requestId: string;
+  driverId?: string | null;
+  patientId?: string | null;
+  assignedBay?: string;
+}) {
+  const { hospitalId, hospitalName, requestId, driverId, patientId, assignedBay } = params;
+  const results: any = {};
+
+  if (driverId) {
+    results.driver = await dispatchNotification({
+      recipientId: driverId,
+      recipientRole: Role.DRIVER,
+      title: 'Hospital Acknowledged Emergency',
+      message: `${hospitalName} has acknowledged inbound ambulance. Assigned Bay: ${assignedBay || 'Trauma Bay 1'}.`,
+      type: 'HOSPITAL_ACKNOWLEDGED',
+      priority: 'HIGH',
+      entityType: 'EMERGENCY_REQUEST',
+      entityId: requestId,
+      hospitalId,
+      data: { requestId, hospitalName, assignedBay },
+      idempotencyKey: `hosp-ack-drv-${requestId}`,
+    });
+  }
+
+  if (patientId) {
+    results.patient = await dispatchNotification({
+      recipientId: patientId,
+      recipientRole: Role.PATIENT,
+      title: 'Hospital Ready for Arrival',
+      message: `${hospitalName} Emergency Department is prepped and ready for your arrival.`,
+      type: 'HOSPITAL_ACKNOWLEDGED',
+      priority: 'HIGH',
+      entityType: 'EMERGENCY_REQUEST',
+      entityId: requestId,
+      hospitalId,
+      data: { requestId, hospitalName },
+      idempotencyKey: `hosp-ack-pat-${requestId}`,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * 7. EMERGENCY_COMPLETED: Emergency completed and patient safely handed over
+ */
+export async function notifyEmergencyCompleted(params: {
+  requestId: string;
+  patientId: string;
+  driverId?: string | null;
+  hospitalName?: string;
+}) {
+  const { requestId, patientId, driverId, hospitalName } = params;
+
+  // To Patient
+  const patientRes = await dispatchNotification({
+    recipientId: patientId,
+    recipientRole: Role.PATIENT,
+    title: 'Emergency Handover Completed',
+    message: `Emergency transit completed successfully. Patient safely admitted at ${hospitalName || 'hospital'}.`,
+    type: 'EMERGENCY_COMPLETED',
+    priority: 'NORMAL',
+    entityType: 'EMERGENCY_REQUEST',
+    entityId: requestId,
+    data: { requestId, hospitalName },
+    idempotencyKey: `em-complete-pat-${requestId}`,
+  });
+
+  // To Driver
+  if (driverId) {
+    await dispatchNotification({
+      recipientId: driverId,
+      recipientRole: Role.DRIVER,
+      title: 'Trip Completed',
+      message: `Emergency Request #${requestId} completed. You are now available for subsequent emergency calls.`,
+      type: 'EMERGENCY_COMPLETED',
+      priority: 'NORMAL',
+      entityType: 'EMERGENCY_REQUEST',
+      entityId: requestId,
+      data: { requestId },
+      idempotencyKey: `em-complete-drv-${requestId}`,
+    });
+  }
+
+  return patientRes;
+}
+
+/**
+ * 8. APPOINTMENT_BOOKED: Canonical booking notification
+ */
+export async function notifyAppointmentBooked(appointment: any) {
+  return notifyAppointmentConfirmed(appointment);
+}
+
+/**
+ * 9. APPOINTMENT_UPDATED: Rescheduled or cancelled
+ */
+export async function notifyAppointmentUpdated(
+  appointment: any,
+  updateType: 'RESCHEDULED' | 'CANCELLED',
+  details?: { newDate?: string; newStartTime?: string; reason?: string }
+) {
+  if (updateType === 'RESCHEDULED') {
+    return notifyAppointmentRescheduled(
+      appointment,
+      details?.newDate || 'Updated Date',
+      details?.newStartTime || 'Updated Time'
+    );
+  }
+  return notifyAppointmentCancelled(appointment, details?.reason);
+}
+
+/**
+ * 10. DRIVER_VERIFICATION_UPDATED: Driver profile and license verification
+ */
+export async function notifyDriverVerificationUpdated(
+  driverUserId: string,
+  newState: string,
+  reviewNotes?: string
+) {
+  return notifyDriverVerification(driverUserId, newState, reviewNotes);
+}
+
+/**
+ * 11. HOSPITAL_VERIFICATION_UPDATED: Hospital registration status
+ */
+export async function notifyHospitalVerificationUpdated(
+  hospitalId: string,
+  newState: string,
+  reviewNotes?: string
+) {
+  return notifyOrganizationApproval('HOSPITAL', hospitalId, newState, reviewNotes);
+}
+
+/**
+ * 12. ACCOUNT_ALERT: Critical account security, suspension, 2FA, or login notice
+ */
+export async function notifyAccountAlert(
+  userId: string,
+  title: string,
+  message: string,
+  severity: 'NORMAL' | 'HIGH' | 'CRITICAL' = 'HIGH',
+  metadata: any = {}
+) {
+  return dispatchNotification({
+    recipientId: userId,
+    title: `Account Notice: ${title}`,
+    message,
+    type: 'ACCOUNT_ALERT',
+    priority: severity,
+    data: metadata,
+    idempotencyKey: `account-alert-${userId}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+  });
 }

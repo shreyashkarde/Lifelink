@@ -22,6 +22,9 @@ import {
   History,
   CalendarX,
   Sliders,
+  Edit,
+  FileBadge,
+  Award,
 } from 'lucide-react';
 import { MEDICAL_SPECIALIZATIONS } from '../../constants/specializations';
 import { formatINR, formatIndianPhone } from '../../utils/localization';
@@ -45,11 +48,28 @@ export const DoctorAppointmentsSection: React.FC<DoctorAppointmentsSectionProps>
   const [docName, setDocName] = useState('');
   const [docSpecialization, setDocSpecialization] = useState<string>(MEDICAL_SPECIALIZATIONS[0]);
   const [docQualifications, setDocQualifications] = useState('');
+  const [docRegistrationNumber, setDocRegistrationNumber] = useState('');
+  const [docRegistrationAuthority, setDocRegistrationAuthority] = useState('Maharashtra Medical Council');
+  const [docVerificationStatus, setDocVerificationStatus] = useState('VERIFIED_PARTNER');
+  const [docDesignation, setDocDesignation] = useState('Senior Attending Consultant');
   const [docExperience, setDocExperience] = useState('5');
   const [docFee, setDocFee] = useState('500');
   const [docDefaultSlotDuration, setDocDefaultSlotDuration] = useState('15');
   const [addingDoctor, setAddingDoctor] = useState(false);
   const [doctorActionMsg, setDoctorActionMsg] = useState('');
+
+  // Edit Doctor State
+  const [editingDoctor, setEditingDoctor] = useState<any | null>(null);
+  const [editDocName, setEditDocName] = useState('');
+  const [editDocSpecialization, setEditDocSpecialization] = useState<string>(MEDICAL_SPECIALIZATIONS[0]);
+  const [editDocQualifications, setEditDocQualifications] = useState('');
+  const [editDocRegistrationNumber, setEditDocRegistrationNumber] = useState('');
+  const [editDocRegistrationAuthority, setEditDocRegistrationAuthority] = useState('Maharashtra Medical Council');
+  const [editDocVerificationStatus, setEditDocVerificationStatus] = useState('VERIFIED_PARTNER');
+  const [editDocDesignation, setEditDocDesignation] = useState('');
+  const [editDocExperience, setEditDocExperience] = useState('5');
+  const [editDocFee, setEditDocFee] = useState('500');
+  const [savingDoctor, setSavingDoctor] = useState(false);
 
   // Daily Slots Roster State
   const [selectedDate, setSelectedDate] = useState<string>(
@@ -156,6 +176,10 @@ export const DoctorAppointmentsSection: React.FC<DoctorAppointmentsSectionProps>
           name: docName.trim(),
           specialization: docSpecialization,
           qualifications: docQualifications.trim() || undefined,
+          registrationNumber: docRegistrationNumber.trim() || undefined,
+          registrationAuthority: docRegistrationAuthority.trim() || undefined,
+          verificationStatus: docVerificationStatus,
+          designation: docDesignation.trim() || undefined,
           experienceYears: parseInt(docExperience) || 0,
           consultationFee: parseFloat(docFee) || 0,
           defaultSlotDuration: parseInt(docDefaultSlotDuration) || 15,
@@ -165,12 +189,60 @@ export const DoctorAppointmentsSection: React.FC<DoctorAppointmentsSectionProps>
       setShowAddDoctorModal(false);
       setDocName('');
       setDocQualifications('');
-      setDoctorActionMsg('Doctor added successfully.');
+      setDocRegistrationNumber('');
+      setDoctorActionMsg('Doctor registered to hospital medical roster successfully.');
       fetchDoctors();
     } catch (err: any) {
       alert(err.message || 'Failed to create doctor');
     } finally {
       setAddingDoctor(false);
+    }
+  };
+
+  // Open Edit Doctor Modal
+  const handleOpenEditDoctor = (doc: any) => {
+    setEditingDoctor(doc);
+    setEditDocName(doc.name || '');
+    setEditDocSpecialization(doc.specialization || MEDICAL_SPECIALIZATIONS[0]);
+    setEditDocQualifications(doc.qualifications || '');
+    setEditDocRegistrationNumber(doc.registrationNumber || '');
+    setEditDocRegistrationAuthority(doc.registrationAuthority || 'Maharashtra Medical Council');
+    setEditDocVerificationStatus(doc.verificationStatus || 'VERIFIED_PARTNER');
+    setEditDocDesignation(doc.designation || 'Attending Consultant');
+    setEditDocExperience(String(doc.experienceYears || 5));
+    setEditDocFee(String(doc.consultationFee || 500));
+  };
+
+  // Update Doctor
+  const handleUpdateDoctor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingDoctor) return;
+    setSavingDoctor(true);
+    setDoctorActionMsg('');
+
+    try {
+      await apiFetch(`/doctors/${editingDoctor.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editDocName.trim(),
+          specialization: editDocSpecialization,
+          qualifications: editDocQualifications.trim() || undefined,
+          registrationNumber: editDocRegistrationNumber.trim() || undefined,
+          registrationAuthority: editDocRegistrationAuthority.trim() || undefined,
+          verificationStatus: editDocVerificationStatus,
+          designation: editDocDesignation.trim() || undefined,
+          experienceYears: parseInt(editDocExperience) || 0,
+          consultationFee: parseFloat(editDocFee) || 0,
+        }),
+      });
+
+      setEditingDoctor(null);
+      setDoctorActionMsg('Doctor profile & medical credentials updated successfully.');
+      fetchDoctors();
+    } catch (err: any) {
+      alert(err.message || 'Failed to update doctor profile');
+    } finally {
+      setSavingDoctor(false);
     }
   };
 
@@ -850,6 +922,24 @@ export const DoctorAppointmentsSection: React.FC<DoctorAppointmentsSectionProps>
                       </p>
                     )}
 
+                    {doc.registrationNumber && (
+                      <div className="flex items-center gap-1.5 text-3xs font-mono text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/40 px-2 py-0.5 rounded-md w-fit">
+                        <FileBadge className="w-3 h-3 text-[#008F83] shrink-0" />
+                        <span>Reg: {doc.registrationNumber}</span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <span className="px-1.5 py-0.5 rounded text-4xs font-bold uppercase tracking-wider bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
+                        {doc.verificationStatus || 'VERIFIED_PARTNER'}
+                      </span>
+                      {doc.designation && (
+                        <span className="text-4xs text-slate-400 truncate max-w-[150px]">
+                          {doc.designation}
+                        </span>
+                      )}
+                    </div>
+
                     {doc.unavailableDates && doc.unavailableDates.length > 0 && (
                       <div className="pt-1">
                         <span className="text-4xs font-mono uppercase text-amber-500 font-bold block mb-1">
@@ -870,13 +960,23 @@ export const DoctorAppointmentsSection: React.FC<DoctorAppointmentsSectionProps>
                   </div>
 
                   <div className="pt-3 border-t border-slate-100 dark:border-slate-850 flex items-center justify-between gap-2">
-                    <button
-                      onClick={() => setLeaveModalDoctor(doc)}
-                      className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-900/50 text-amber-600 text-3xs font-bold hover:bg-amber-50 dark:hover:bg-amber-950/20 transition-colors flex items-center gap-1 cursor-pointer"
-                    >
-                      <CalendarX className="w-3 h-3" />
-                      <span>Leaves</span>
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => handleOpenEditDoctor(doc)}
+                        className="px-2.5 py-1 rounded-lg border border-teal-300 dark:border-teal-900/50 text-teal-600 dark:text-teal-400 text-3xs font-bold hover:bg-teal-50 dark:hover:bg-teal-950/20 transition-colors flex items-center gap-1 cursor-pointer"
+                      >
+                        <Edit className="w-3 h-3" />
+                        <span>Edit</span>
+                      </button>
+
+                      <button
+                        onClick={() => setLeaveModalDoctor(doc)}
+                        className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-900/50 text-amber-600 text-3xs font-bold hover:bg-amber-50 dark:hover:bg-amber-950/20 transition-colors flex items-center gap-1 cursor-pointer"
+                      >
+                        <CalendarX className="w-3 h-3" />
+                        <span>Leaves</span>
+                      </button>
+                    </div>
 
                     <button
                       onClick={() => handleToggleDoctorActive(doc)}
@@ -960,6 +1060,63 @@ export const DoctorAppointmentsSection: React.FC<DoctorAppointmentsSectionProps>
                 />
               </div>
 
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Medical Council Reg. Number
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. MMC-2018-09-4412"
+                    value={docRegistrationNumber}
+                    onChange={(e) => setDocRegistrationNumber(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Registration Authority
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Maharashtra Medical Council"
+                    value={docRegistrationAuthority}
+                    onChange={(e) => setDocRegistrationAuthority(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Designation / Title
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Senior Attending Consultant"
+                    value={docDesignation}
+                    onChange={(e) => setDocDesignation(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Verification Status
+                  </label>
+                  <select
+                    value={docVerificationStatus}
+                    onChange={(e) => setDocVerificationStatus(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="VERIFIED_PARTNER">VERIFIED_PARTNER</option>
+                    <option value="VISITING_CONSULTANT">VISITING_CONSULTANT</option>
+                    <option value="DEPARTMENT_HEAD">DEPARTMENT_HEAD</option>
+                    <option value="HONORARY_FACULTY">HONORARY_FACULTY</option>
+                  </select>
+                </div>
+              </div>
+
               <div className="grid grid-cols-3 gap-3">
                 <div>
                   <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
@@ -1018,6 +1175,177 @@ export const DoctorAppointmentsSection: React.FC<DoctorAppointmentsSectionProps>
                   className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-black shadow-md shadow-emerald-600/20 transition-all cursor-pointer"
                 >
                   {addingDoctor ? 'Registering...' : 'Add Doctor'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------------------------------------------------
+          MODAL: Edit Doctor Credentials & Status
+          ------------------------------------------------------------- */}
+      {editingDoctor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fadeIn">
+          <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 md:p-8 max-w-lg w-full shadow-2xl space-y-6">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-lg font-black text-slate-900 dark:text-white">
+                  Edit Doctor Profile
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Update verified medical council credentials and clinic fee
+                </p>
+              </div>
+              <button
+                onClick={() => setEditingDoctor(null)}
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-900"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUpdateDoctor} className="space-y-4">
+              <div>
+                <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                  Doctor Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editDocName}
+                  onChange={(e) => setEditDocName(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                  Medical Specialization *
+                </label>
+                <select
+                  value={editDocSpecialization}
+                  onChange={(e) => setEditDocSpecialization(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                >
+                  {MEDICAL_SPECIALIZATIONS.map((spec) => (
+                    <option key={spec} value={spec}>
+                      {spec}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                  Qualifications & Certifications
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. MBBS, MD (Cardiology)"
+                  value={editDocQualifications}
+                  onChange={(e) => setEditDocQualifications(e.target.value)}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Medical Council Reg. Number
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. MMC-2018-09-4412"
+                    value={editDocRegistrationNumber}
+                    onChange={(e) => setEditDocRegistrationNumber(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Registration Authority
+                  </label>
+                  <input
+                    type="text"
+                    value={editDocRegistrationAuthority}
+                    onChange={(e) => setEditDocRegistrationAuthority(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Designation / Title
+                  </label>
+                  <input
+                    type="text"
+                    value={editDocDesignation}
+                    onChange={(e) => setEditDocDesignation(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Verification Status
+                  </label>
+                  <select
+                    value={editDocVerificationStatus}
+                    onChange={(e) => setEditDocVerificationStatus(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  >
+                    <option value="VERIFIED_PARTNER">VERIFIED_PARTNER</option>
+                    <option value="VISITING_CONSULTANT">VISITING_CONSULTANT</option>
+                    <option value="DEPARTMENT_HEAD">DEPARTMENT_HEAD</option>
+                    <option value="HONORARY_FACULTY">HONORARY_FACULTY</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Experience (Yrs)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="60"
+                    value={editDocExperience}
+                    onChange={(e) => setEditDocExperience(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-2xs font-bold uppercase tracking-wider text-slate-400 mb-1">
+                    Fee (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={editDocFee}
+                    onChange={(e) => setEditDocFee(e.target.value)}
+                    className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="flex gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingDoctor(null)}
+                  className="flex-1 py-3 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-900 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDoctor}
+                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-black shadow-md shadow-emerald-600/20 transition-all cursor-pointer"
+                >
+                  {savingDoctor ? 'Saving Changes...' : 'Save Doctor Profile'}
                 </button>
               </div>
             </form>

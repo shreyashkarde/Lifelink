@@ -18,12 +18,13 @@ export interface RawFacilityImportItem {
   alternateNumber?: string;
   address: string;
   locality?: string;
+  village?: string | null;
   tehsil?: string;
   coverageGroup?: string;
   city?: string;
   district?: string;
   state?: string;
-  pincode?: string;
+  pincode?: string | null;
   lat?: number | string | null;
   lng?: number | string | null;
   coordinateQuality?: string;
@@ -135,7 +136,25 @@ export const NAGPUR_CITY_BOUNDS = {
   maxLng: 79.20,
 };
 
+export const NAGPUR_14_TALUKAS = [
+  'Nagpur Urban',
+  'Nagpur Rural',
+  'Kamptee',
+  'Hingna',
+  'Kalmeshwar',
+  'Katol',
+  'Narkhed',
+  'Saoner',
+  'Parseoni',
+  'Ramtek',
+  'Mouda',
+  'Umred',
+  'Kuhi',
+  'Bhiwapur',
+] as const;
+
 const KNOWN_DISTRICT_TALUKAS = [
+  'NAGPUR RURAL',
   'KAMPTEE',
   'HINGNA',
   'KATOL',
@@ -217,7 +236,7 @@ export function normalizeIndianDirectoryPhone(raw: string): { normalized: string
 export function validateNagpurCoordinates(
   lat: number | null | undefined,
   lng: number | null | undefined
-): { isValid: boolean; isDistrictWide: boolean; issue?: string } {
+): { isValid: boolean; isDistrictWide: boolean; scope?: 'NAGPUR_CITY' | 'NAGPUR_DISTRICT'; issue?: string } {
   if (lat === null || lat === undefined || lng === null || lng === undefined) {
     return { isValid: false, isDistrictWide: false, issue: 'Missing coordinates' };
   }
@@ -250,7 +269,7 @@ export function validateNagpurCoordinates(
     lng >= NAGPUR_CITY_BOUNDS.minLng &&
     lng <= NAGPUR_CITY_BOUNDS.maxLng;
 
-  return { isValid: true, isDistrictWide: !inCity };
+  return { isValid: true, isDistrictWide: !inCity, scope: inCity ? 'NAGPUR_CITY' : 'NAGPUR_DISTRICT' };
 }
 
 /**
@@ -359,6 +378,20 @@ export async function validateFacilityBatch(
       'TRAUMA_CENTRE',
       'DAYCARE_CLINIC',
       'GENERAL_HOSPITAL',
+      'PRIVATE_HOSPITAL',
+      'CLINIC',
+      'NURSING_HOME',
+      'DENTAL_CLINIC',
+      'DIAGNOSTIC_LAB',
+      'IMAGING_CENTRE',
+      'BLOOD_BANK',
+      'DIALYSIS_CENTRE',
+      'PHYSIOTHERAPY_CENTRE',
+      'REHABILITATION_CENTRE',
+      'SUB_CENTRE',
+      'AYUSHMAN_AROGYA_MANDIR',
+      'INSTITUTIONAL_HEALTH_CENTRE',
+      'DISPENSARY',
     ];
     if (!raw.facilityType || !validTypes.includes(raw.facilityType.trim().toUpperCase())) {
       errors.push({
@@ -815,6 +848,158 @@ export async function executeFacilityImport(
   return { inserted, updated, issuesRecorded };
 }
 
+export interface RawDoctorImportItem {
+  name: string;
+  specialization: string;
+  designation?: string | null;
+  qualifications?: string | null;
+  experienceYears?: number | null;
+  registrationNumber?: string | null;
+  registrationAuthority?: string | null;
+  contactPhone?: string | null;
+  professionalAddress?: string | null;
+  hospitalId?: string | null;
+  specialtiesList?: string[];
+  sourceUrl?: string | null;
+  sourceName?: string | null;
+  verificationStatus?: string;
+  bookingEnabled?: boolean;
+}
+
+export async function validateDoctorBatch(
+  records: RawDoctorImportItem[]
+): Promise<ImportPreviewResult<any>> {
+  const preview: ImportPreviewResult<any> = {
+    total: records.length,
+    validCount: 0,
+    warningCount: 0,
+    errorCount: 0,
+    duplicateCount: 0,
+    validRecords: [],
+    issues: [],
+  };
+
+  const existingDoctors = await prisma.doctor.findMany();
+
+  for (let idx = 0; idx < records.length; idx++) {
+    const raw = records[idx];
+    const errors: ValidationIssue[] = [];
+    const warnings: ValidationIssue[] = [];
+
+    // 1. Mandatory Name
+    if (!raw.name || raw.name.trim().length < 3) {
+      errors.push({ field: 'name', issue: 'Doctor name is required (min 3 chars)', severity: 'ERROR' });
+    }
+
+    // 2. Mandatory Specialization
+    if (!raw.specialization || raw.specialization.trim().length < 2) {
+      errors.push({ field: 'specialization', issue: 'Specialization is required (e.g., Cardiology, General Medicine)', severity: 'ERROR' });
+    }
+
+    // 3. Contact Phone validation if provided
+    let normalizedPhone: string | null = null;
+    if (raw.contactPhone) {
+      const phoneNorm = normalizeIndianDirectoryPhone(raw.contactPhone);
+      if (phoneNorm.type !== 'INVALID' && phoneNorm.normalized) {
+        normalizedPhone = phoneNorm.normalized;
+      } else {
+        warnings.push({
+          field: 'contactPhone',
+          issue: `Contact phone '${raw.contactPhone}' is invalid or unparseable. Preserving raw contact info.`,
+          severity: 'WARNING',
+        });
+      }
+    }
+
+    // 4. Source URL Provenance
+    if (!raw.sourceUrl || !raw.sourceUrl.startsWith('http')) {
+      errors.push({ field: 'sourceUrl', issue: 'Valid source URL provenance required (http/https)', severity: 'ERROR' });
+    }
+
+    // 5. Duplicate Detection
+    let isDuplicate = false;
+    let duplicateOf: string | undefined;
+
+    const formattedName = /^dr\.?\s+/i.test(raw.name) ? raw.name.trim() : `Dr. ${raw.name.trim()}`;
+    const normName = normalizeTextForMatching(formattedName.replace(/^dr\.?\s+/i, ''));
+
+    const allCandidates = [
+      ...existingDoctors,
+      ...preview.validRecords.map((r) => ({
+        id: r.id || 'batch-item',
+        name: r.name,
+        registrationNumber: r.registrationNumber,
+        hospitalId: r.hospitalId,
+      })),
+    ];
+
+    for (const cand of allCandidates) {
+      if (raw.registrationNumber && cand.registrationNumber && raw.registrationNumber === cand.registrationNumber) {
+        isDuplicate = true;
+        duplicateOf = `${cand.name} (Reg: ${cand.registrationNumber})`;
+        break;
+      }
+      const candNorm = normalizeTextForMatching(String(cand.name || '').replace(/^dr\.?\s+/i, ''));
+      if (normName && candNorm && normName === candNorm) {
+        if (!raw.hospitalId || !cand.hospitalId || raw.hospitalId === cand.hospitalId) {
+          isDuplicate = true;
+          duplicateOf = `${cand.name} (${cand.id})`;
+          break;
+        }
+      }
+    }
+
+    if (isDuplicate) {
+      warnings.push({
+        field: 'duplicate',
+        issue: `Potential duplicate of existing doctor: ${duplicateOf}`,
+        severity: 'WARNING',
+      });
+      preview.duplicateCount++;
+    }
+
+    if (errors.length > 0) {
+      preview.errorCount++;
+    } else {
+      preview.validCount++;
+      if (warnings.length > 0) preview.warningCount++;
+
+      const cleanRecord = {
+        name: formattedName,
+        specialization: raw.specialization.trim(),
+        designation: raw.designation || null,
+        qualifications: raw.qualifications || null,
+        experienceYears: typeof raw.experienceYears === 'number' ? raw.experienceYears : null,
+        registrationNumber: raw.registrationNumber || null,
+        registrationAuthority: raw.registrationAuthority || 'Maharashtra Medical Council',
+        contactPhone: normalizedPhone || raw.contactPhone || null,
+        publiclyListedContact: normalizedPhone || raw.contactPhone || null,
+        professionalAddress: raw.professionalAddress || 'Nagpur, Maharashtra',
+        hospitalId: raw.hospitalId || null,
+        sourceUrl: raw.sourceUrl,
+        sourceName: raw.sourceName || 'Doctor Registry Import',
+        verificationStatus: 'PUBLIC_DIRECTORY_LISTED',
+        bookingEnabled: false, // Strict conceptual separation
+        specialtiesList: raw.specialtiesList || [raw.specialization.trim()],
+        isDuplicate,
+        duplicateOf,
+      };
+      preview.validRecords.push(cleanRecord);
+    }
+
+    if (errors.length > 0 || warnings.length > 0) {
+      preview.issues.push({
+        recordIndex: idx,
+        recordName: raw.name || `Doctor #${idx + 1}`,
+        errors,
+        warnings,
+      });
+    }
+  }
+
+  return preview;
+}
+
 export async function executeAmbulanceImport(
   records: any[],
   actorId: string = 'system-admin'
@@ -856,3 +1041,4 @@ export async function executeAmbulanceImport(
 
   return { inserted, updated, issuesRecorded };
 }
+

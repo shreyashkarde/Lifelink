@@ -1,9 +1,15 @@
 import { Router } from 'express';
-import { Role, BedStatus, WardType, BookingType, BookingStatus, TriageLevel, VerificationState } from '@prisma/client';
+import { Role, BedStatus, WardType, BookingType, BookingStatus, TriageLevel, VerificationState, RequestStatus, TripLifecycleStatus } from '@prisma/client';
 import { authenticate, AuthRequest } from '../middleware/auth';
 import prisma from '../db';
-import { broadcastToHospital, broadcastToDriver, broadcastToPatient, getIO } from '../socket';
+import { broadcastToHospital, broadcastToHospitalScoped, broadcastToDriver, broadcastToPatient, emitEmergencyEvent, getIO } from '../socket';
 import { logAdminActivity } from '../utils/activityLogger';
+import { dispatchNotification } from '../services/notificationService';
+import { normalizeIndianPhone } from '../utils/phoneUtils';
+import {
+  normalizeHospitalSearchQuery,
+  searchMergedHospitalDirectory,
+} from '../services/hospitalSearchService';
 
 const router = Router();
 
@@ -22,10 +28,10 @@ async function getAdminHospital(userId: string, role?: Role) {
   return prisma.hospital.findFirst();
 }
 
-// Helper: Seed realistic default bed layout if hospital has no beds
+// Helper: Seed realistic default bed layout if hospital has no beds (Demo hospitals ONLY)
 async function ensureHospitalBeds(hospitalId: string) {
   const hospital = await prisma.hospital.findUnique({ where: { id: hospitalId } });
-  if (!hospital) return;
+  if (!hospital || !hospital.isDemo) return; // STRICT: Real registered facilities manage genuine beds only
   const count = await prisma.hospitalBed.count({ where: { hospitalId } });
   if (count > 0 || (hospital.totalBeds && hospital.totalBeds > 0)) return;
 
@@ -166,7 +172,7 @@ router.get('/nearby', async (req, res) => {
     const lngStr = req.query.lng as string | undefined;
     const radiusStr = (req.query.radiusKm || req.query.radius) as string | undefined;
     const rawSearch = req.query.search as string | undefined;
-    const search = rawSearch ? rawSearch.replace(/\s+/g, ' ').trim().toLowerCase() : undefined;
+    const search = normalizeHospitalSearchQuery(rawSearch) || undefined;
 
     // Validate coordinates if provided; if neither lat nor lng provided, fall back to manual browse
     const hasCoordinatesQuery = latStr !== undefined || lngStr !== undefined;
@@ -208,202 +214,29 @@ router.get('/nearby', async (req, res) => {
     }
 
     const limitStr = req.query.limit as string | undefined;
-    const limit = limitStr ? Math.min(50, Math.max(1, parseInt(limitStr, 10))) : 30;
+    const limit = limitStr ? Math.min(250, Math.max(1, parseInt(limitStr, 10) || 50)) : 50;
+    const pageStr = req.query.page as string | undefined;
+    const page = pageStr ? Math.max(1, parseInt(pageStr, 10) || 1) : 1;
 
-    let hospitals = await prisma.hospital.findMany({
-      where: {
-        verificationState: { notIn: [VerificationState.SUSPENDED, VerificationState.REJECTED] },
-      },
-      include: {
-        doctors: {
-          where: { isActive: true },
-          select: {
-            id: true,
-            name: true,
-            specialization: true,
-            designation: true,
-            experienceYears: true,
-            consultationFee: true,
-            bookingEnabled: true,
-            verificationStatus: true,
-            profileUrl: true,
-            imageUrl: true,
-            sourceUrl: true,
-          },
-        },
-      },
-      orderBy: { name: 'asc' },
-    });
-
-    // Exclude records with missing or invalid coordinates
-    hospitals = hospitals.filter((h) => {
-      if (h.lat === null || h.lng === null || isNaN(h.lat) || isNaN(h.lng)) return false;
-      if (h.lat < -90 || h.lat > 90 || h.lng < -180 || h.lng > 180) return false;
-      return true;
-    });
-
-    let combinedHospitals: any[] = hospitals.map((h: any) => ({
-      ...h,
-      isLifeLinkPartner: h.id === 'hosp-gmch-nagpur' || h.id === 'hosp-mayo-nagpur',
-      linkStatus: h.linkStatus || 'LINKED_PARTNER',
-      aliases: h.aliases || [],
-      alternateNames: h.alternateNames || [],
-      locality: h.locality || null,
-      specialties: h.specialties || [],
-      coverageZone: h.coverageZone || (h.locality?.toLowerCase().includes('rural') || h.address?.toLowerCase().includes('rural') ? 'NAGPUR_DISTRICT_RURAL' : 'NAGPUR_CITY'),
-      coverageGroup: h.coverageGroup || 'NAGPUR_CITY',
-      verificationStatus: h.verificationState || 'VERIFIED',
-    }));
-
-    // Always merge directory facilities unless explicitly disabled with includeDirectory=false
-    if (req.query.includeDirectory !== 'false') {
-      const dirFacilities = await prisma.directoryFacility.findMany({
-        where: {
-          isDuplicate: false,
-          verificationStatus: { in: ['VERIFIED', 'PENDING_REVIEW'] },
-        },
-      });
-
-      for (const df of dirFacilities) {
-        const dfAny = df as any;
-        const existingIdx = combinedHospitals.findIndex(
-          (h) => h.id === df.linkedHospitalId || h.id === df.id || h.name.toLowerCase() === df.name.toLowerCase()
-        );
-
-        if (existingIdx >= 0) {
-          // Merge metadata into existing record if missing
-          const existing = combinedHospitals[existingIdx];
-          if (!existing.locality && df.locality) existing.locality = df.locality;
-          if ((!existing.aliases || existing.aliases.length === 0) && (dfAny.alternateNames || dfAny.aliases)) {
-            existing.aliases = dfAny.alternateNames || dfAny.aliases;
-          }
-          if ((!existing.specialties || existing.specialties.length === 0) && df.specialties) {
-            existing.specialties = df.specialties;
-          }
-          if (!existing.website && df.website) existing.website = df.website;
-          if (!existing.coverageZone && df.coverageGroup) existing.coverageZone = df.coverageGroup;
-        } else {
-          if (df.lat !== null && df.lng !== null && !isNaN(df.lat) && !isNaN(df.lng)) {
-            // Find any doctors associated with this directory facility
-            const dfDoctors = await prisma.doctor.findMany({
-              where: { hospitalId: df.id, isActive: true },
-              select: {
-                id: true,
-                name: true,
-                specialization: true,
-                designation: true,
-                experienceYears: true,
-                consultationFee: true,
-                bookingEnabled: true,
-                verificationStatus: true,
-                profileUrl: true,
-                imageUrl: true,
-                sourceUrl: true,
-              },
-            });
-
-            const resolvedZone = df.coverageGroup || (df.locality?.toLowerCase().includes('rural') || df.address?.toLowerCase().includes('rural') || (df.tehsil && df.tehsil !== 'Nagpur Urban') ? 'NAGPUR_DISTRICT_RURAL' : 'NAGPUR_CITY');
-
-            combinedHospitals.push({
-              id: df.id,
-              name: df.name,
-              address: df.address,
-              locality: df.locality || null,
-              aliases: dfAny.alternateNames || dfAny.aliases || [],
-              alternateNames: dfAny.alternateNames || [],
-              specialties: df.specialties || [],
-              contactNumber: df.contactNumber,
-              emergencyPhone: df.emergencyPhone || df.emergencyHelpline || null,
-              lat: df.lat,
-              lng: df.lng,
-              availableBeds: 0,
-              totalBeds: 0,
-              isLifeLinkPartner: false,
-              linkStatus: df.linkStatus || 'UNLINKED',
-              facilityType: df.facilityType,
-              ownership: df.ownership,
-              coverageZone: resolvedZone,
-              coverageGroup: resolvedZone,
-              verificationStatus: df.verificationStatus || 'PUBLIC_DIRECTORY_LISTED',
-              sourceUrl: df.sourceUrl,
-              website: df.website || null,
-              doctors: dfDoctors,
-            });
-          }
-        }
-      }
-    }
-
-    // Filter by coverage zone if specified (NAGPUR_CITY vs NAGPUR_DISTRICT_RURAL)
     const zoneFilter = (req.query.zone || req.query.coverageZone || req.query.coverageGroup) as string | undefined;
-    if (zoneFilter) {
-      const normalizedZone = zoneFilter.trim().toUpperCase();
-      combinedHospitals = combinedHospitals.filter(
-        (h) => h.coverageZone === normalizedZone || h.coverageGroup === normalizedZone
-      );
-    }
+    const tehsilFilter = req.query.tehsil as string | undefined;
+    const cityFilter = req.query.city as string | undefined;
 
-    if (search) {
-      combinedHospitals = combinedHospitals.filter((h) => {
-        // 1. Direct name match
-        if (h.name && h.name.toLowerCase().includes(search)) return true;
-
-        // 2. Address match
-        if (h.address && h.address.toLowerCase().includes(search)) return true;
-
-        // 3. Locality / city match
-        if (h.locality && h.locality.toLowerCase().includes(search)) return true;
-        if (h.city && h.city.toLowerCase().includes(search)) return true;
-
-        // 4. Aliases & Alternate names match (e.g. "Alexis", "Alexis Hospital", "Max Hospital Mankapur")
-        const aliases = Array.isArray(h.aliases)
-          ? h.aliases
-          : (typeof h.aliases === 'string' ? [h.aliases] : []);
-        const altNames = Array.isArray(h.alternateNames)
-          ? h.alternateNames
-          : (typeof h.alternateNames === 'string' ? [h.alternateNames] : []);
-        const allAliases = [...aliases, ...altNames];
-        if (allAliases.some((a: string) => String(a).toLowerCase().includes(search))) return true;
-
-        // 5. Specialties match
-        const specs = Array.isArray(h.specialties)
-          ? h.specialties
-          : (typeof h.specialties === 'string' ? [h.specialties] : []);
-        if (specs.some((s: string) => String(s).toLowerCase().includes(search))) return true;
-
-        // 6. Doctor names, designations, and specializations match
-        if (h.doctors && Array.isArray(h.doctors)) {
-          const docMatch = h.doctors.some((d: any) =>
-            (d.name && d.name.toLowerCase().includes(search)) ||
-            (d.specialization && d.specialization.toLowerCase().includes(search)) ||
-            (d.designation && d.designation.toLowerCase().includes(search))
-          );
-          if (docMatch) return true;
-        }
-
-        return false;
-      });
-    }
-
-    hospitals = combinedHospitals;
+    const searchResult = await searchMergedHospitalDirectory({
+      search,
+      lat: userLat,
+      lng: userLng,
+      radiusKm: radius,
+      includeDirectory: req.query.includeDirectory !== 'false',
+      zoneFilter,
+      tehsil: tehsilFilter,
+      city: cityFilter,
+      limit,
+      page,
+      requireCoordinates: false,
+    });
 
     if (userLat !== null && userLng !== null) {
-      const hospitalsWithDistance = hospitals.map((h) => {
-        const distanceKm = haversineDistanceKm(userLat!, userLng!, h.lat, h.lng);
-        return {
-          ...h,
-          distanceKm: Math.round(distanceKm * 100) / 100,
-          distanceUnit: 'km',
-          distanceType: 'STRAIGHT_LINE_HAVERSINE',
-          distanceLabel: `${(Math.round(distanceKm * 10) / 10).toFixed(1)} km away (straight-line geographic distance)`,
-        };
-      });
-
-      // Filter within radius
-      const filtered = hospitalsWithDistance.filter((h) => h.distanceKm <= radius);
-      filtered.sort((a, b) => a.distanceKm - b.distanceKm);
-
-      const paginated = filtered.slice(0, limit);
       const isSimulated = req.query.isSimulated === 'true' || req.query.simulated === 'true';
 
       return res.json({
@@ -414,35 +247,35 @@ router.get('/nearby', async (req, res) => {
         queryRadiusKm: radius,
         distanceType: 'STRAIGHT_LINE_HAVERSINE',
         distanceDisclaimer: 'Distances are straight-line geographic distance calculations. Actual driving distance and ETA may vary based on road routing.',
-        count: paginated.length,
-        total: filtered.length,
-        limit,
-        hospitals: paginated,
+        count: searchResult.hospitals.length,
+        total: searchResult.total,
+        page: searchResult.page,
+        limit: searchResult.limit,
+        totalPages: searchResult.totalPages,
+        hospitals: searchResult.hospitals,
         isSimulated,
         ...(isSimulated && {
           disclaimer: 'SIMULATED_COORDINATES: Distances are computed using simulated pilot coordinates for development and testing.',
         }),
-        ...(filtered.length === 0 && {
-          message: 'No verified hospitals found within the specified radius.',
+        ...(searchResult.total === 0 && {
+          message: search
+            ? `No matching hospitals found for "${search}".`
+            : 'No verified hospitals found within the specified radius.',
         }),
       });
     }
 
     // Geolocation absent or denied fallback
-    const paginatedFallback = hospitals.slice(0, limit);
     return res.json({
       success: true,
       hasLocation: false,
-      fallbackCity: req.query.city ? String(req.query.city).trim() : 'Nagpur',
-      count: paginatedFallback.length,
-      total: hospitals.length,
-      limit,
-      hospitals: paginatedFallback.map((h) => ({
-        ...h,
-        distanceKm: null,
-        distanceType: 'UNKNOWN',
-        distanceLabel: 'Distance unavailable (location not provided)',
-      })),
+      fallbackCity: cityFilter ? String(cityFilter).trim() : 'Nagpur District',
+      count: searchResult.hospitals.length,
+      total: searchResult.total,
+      page: searchResult.page,
+      limit: searchResult.limit,
+      totalPages: searchResult.totalPages,
+      hospitals: searchResult.hospitals,
     });
   } catch (error: any) {
     return res.status(500).json({ message: error.message || 'Failed to fetch nearby hospitals' });
@@ -810,10 +643,194 @@ router.get('/:hospitalId/doctors', async (req, res) => {
   }
 });
 
+// -------------------------------------------------------------
+// Hospital Profile & Facilities Management (Phase 4)
+// -------------------------------------------------------------
+
+// GET /api/v1/hospitals/profile/current - Fetch full facility profile for authenticated admin
+router.get('/profile/current', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ message: 'No hospital profile linked to this administrator' });
+    }
+
+    const adminUser = await prisma.user.findUnique({
+      where: { id: hospital.adminUserId },
+      select: { id: true, name: true, email: true, phone: true },
+    });
+
+    const bedsCount = await prisma.hospitalBed.count({ where: { hospitalId: hospital.id } });
+    const availableBedsCount = await prisma.hospitalBed.count({
+      where: { hospitalId: hospital.id, status: BedStatus.AVAILABLE },
+    });
+    const occupiedBedsCount = await prisma.hospitalBed.count({
+      where: { hospitalId: hospital.id, status: BedStatus.OCCUPIED },
+    });
+    const cleaningBedsCount = await prisma.hospitalBed.count({
+      where: { hospitalId: hospital.id, status: BedStatus.CLEANING },
+    });
+    const doctorsCount = await prisma.doctor.count({ where: { hospitalId: hospital.id, isActive: true } });
+
+    // Parse configuredCategories if present
+    const categories = typeof hospital.configuredCategories === 'object' && hospital.configuredCategories !== null
+      ? (hospital.configuredCategories as any)
+      : {};
+
+    const profileData = {
+      id: hospital.id,
+      name: hospital.name,
+      address: hospital.address,
+      contactNumber: hospital.contactNumber,
+      city: hospital.city,
+      state: hospital.state,
+      lat: hospital.lat,
+      lng: hospital.lng,
+      locality: hospital.locality || null,
+      website: hospital.website || null,
+      verificationState: hospital.verificationState,
+      isDemo: hospital.isDemo,
+      specialties: Array.isArray(hospital.specialties) ? hospital.specialties : [],
+      operatingHours: categories.operatingHours || {
+        emergency: '24x7 Emergency Services Active',
+        opd: '08:00 AM - 08:00 PM (Mon - Sat)',
+        traumaDesk: '24x7 Continuous Standby',
+      },
+      supportedFacilities: Array.isArray(categories.supportedFacilities)
+        ? categories.supportedFacilities
+        : ['24x7 Emergency ER', 'ICU / Critical Care', 'Blood Bank Access', 'Diagnostic CT/X-Ray'],
+      registrationNumber: categories.registrationNumber || null,
+      facilityType: categories.facilityType || 'Multi-Specialty Hospital',
+      emergencyDeskPhone: categories.emergencyDeskPhone || hospital.contactNumber,
+      metrics: {
+        totalBeds: bedsCount,
+        availableBeds: availableBedsCount,
+        occupiedBeds: occupiedBedsCount,
+        cleaningBeds: cleaningBedsCount,
+        activeDoctors: doctorsCount,
+      },
+      adminUser,
+    };
+
+    return res.json({ success: true, hospital: profileData });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Failed to fetch hospital profile' });
+  }
+});
+
+// PUT /api/v1/hospitals/profile/current - Update facility profile, operating hours, and verified services
+router.put('/profile/current', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ message: 'No hospital profile linked to this administrator' });
+    }
+
+    const {
+      name,
+      contactNumber,
+      emergencyDeskPhone,
+      address,
+      city,
+      state,
+      locality,
+      lat,
+      lng,
+      website,
+      specialties,
+      operatingHours,
+      supportedFacilities,
+      registrationNumber,
+      facilityType,
+    } = req.body;
+
+    // Strict validation
+    if (contactNumber) {
+      const phoneRes = normalizeIndianPhone(contactNumber);
+      if (!phoneRes.isValid) {
+        return res.status(400).json({ message: phoneRes.error || 'Invalid contact phone number' });
+      }
+    }
+
+    const existingCategories = (typeof hospital.configuredCategories === 'object' && hospital.configuredCategories !== null)
+      ? (hospital.configuredCategories as any)
+      : {};
+
+    const updatedCategories = {
+      ...existingCategories,
+      ...(operatingHours !== undefined && { operatingHours }),
+      ...(supportedFacilities !== undefined && { supportedFacilities }),
+      ...(registrationNumber !== undefined && { registrationNumber: String(registrationNumber).trim() }),
+      ...(facilityType !== undefined && { facilityType: String(facilityType).trim() }),
+      ...(emergencyDeskPhone !== undefined && { emergencyDeskPhone: String(emergencyDeskPhone).trim() }),
+    };
+
+    const updateData: any = {
+      configuredCategories: updatedCategories,
+    };
+
+    if (name) updateData.name = String(name).trim();
+    if (contactNumber) updateData.contactNumber = String(contactNumber).trim();
+    if (address) updateData.address = String(address).trim();
+    if (city) updateData.city = String(city).trim();
+    if (state) updateData.state = String(state).trim();
+    if (locality !== undefined) updateData.locality = locality ? String(locality).trim() : null;
+    if (website !== undefined) updateData.website = website ? String(website).trim() : null;
+    if (lat !== undefined && !isNaN(parseFloat(lat))) updateData.lat = parseFloat(lat);
+    if (lng !== undefined && !isNaN(parseFloat(lng))) updateData.lng = parseFloat(lng);
+    if (specialties !== undefined) {
+      updateData.specialties = Array.isArray(specialties)
+        ? specialties.map((s: any) => String(s).trim()).filter(Boolean)
+        : [];
+    }
+
+    const updatedHospital = await prisma.hospital.update({
+      where: { id: hospital.id },
+      data: updateData,
+    });
+
+    // Record audit log for hospital profile change
+    await prisma.activityLog.create({
+      data: {
+        adminId: req.user.id,
+        action: 'HOSPITAL_PROFILE_UPDATED',
+        metadata: {
+          hospitalId: hospital.id,
+          hospitalName: updatedHospital.name,
+          updatedFields: Object.keys(updateData),
+          timestamp: new Date().toISOString(),
+        },
+      },
+    }).catch(() => {});
+
+    // Scoped real-time notification to hospital dashboard
+    broadcastToHospitalScoped(hospital.id, 'hospital:profile_updated', {
+      hospitalId: hospital.id,
+      updatedAt: new Date().toISOString(),
+    });
+
+    return res.json({
+      success: true,
+      message: 'Hospital facility profile updated successfully',
+      hospital: updatedHospital,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Failed to update hospital profile' });
+  }
+});
+
 // GET /api/v1/hospitals/:id - Get hospital details, verified bed breakdown, and doctor specializations
 router.get('/:id', async (req, res, next) => {
   const { id } = req.params;
-  if (['nearby', 'capacities', 'beds', 'bookings', 'fleet', 'capacity'].includes(id)) {
+  if (['nearby', 'capacities', 'beds', 'bookings', 'fleet', 'capacity', 'emergencies', 'drivers', 'ambulances', 'profile', 'affiliations', 'my-doctors', 'appointments', 'doctors'].includes(id)) {
     return next();
   }
 
@@ -835,13 +852,7 @@ router.get('/:id', async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Hospital not found' });
     }
 
-    if (hospital.beds.length === 0) {
-      await ensureHospitalBeds(hospital.id);
-    }
-
-    const currentBeds = hospital.beds.length > 0
-      ? hospital.beds
-      : await prisma.hospitalBed.findMany({ where: { hospitalId: hospital.id } });
+    const currentBeds = hospital.beds;
 
     const bedStats = {
       total: currentBeds.length,
@@ -1122,17 +1133,6 @@ router.get('/capacities', async (req, res) => {
       orderBy: { name: 'asc' },
     });
 
-    // Only seed default test beds if a facility has zero beds AND zero total capacity
-    for (const h of hospitals) {
-      if ((!h.beds || h.beds.length === 0) && (!h.totalBeds || h.totalBeds === 0)) {
-        await ensureHospitalBeds(h.id);
-        h.beds = await prisma.hospitalBed.findMany({
-          where: { hospitalId: h.id },
-          select: { ward: true, category: true, status: true },
-        });
-      }
-    }
-
     if (city) {
       hospitals = hospitals.filter(
         (h) => (h.city && h.city.toLowerCase() === city) || (h.address && h.address.toLowerCase().includes(city))
@@ -1398,6 +1398,707 @@ router.get('/bookings/my', authenticate, async (req: AuthRequest, res) => {
 });
 
 // -------------------------------------------------------------
+// Doctor Affiliation Review & Management (Hospital Administrator)
+// -------------------------------------------------------------
+
+// GET /api/v1/hospitals/affiliations - List doctor affiliations and pending requests for this hospital
+router.get('/affiliations', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    const status = req.query.status as string | undefined;
+    const affiliations = await prisma.hospitalDoctor.findMany({
+      where: {
+        hospitalId: hospital.id,
+        ...(status ? { affiliationStatus: status } : {}),
+      },
+      include: {
+        doctor: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return res.json({
+      success: true,
+      hospital: { id: hospital.id, name: hospital.name },
+      count: affiliations.length,
+      affiliations,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch affiliations' });
+  }
+});
+
+// PUT /api/v1/hospitals/affiliations/:id - Approve, reject or update doctor affiliation request
+router.put('/affiliations/:id', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const { id } = req.params;
+    const { status, notes, department } = req.body;
+
+    const allowedStatuses = ['APPROVED', 'REJECTED', 'SUSPENDED', 'PENDING', 'VERIFIED_PARTNER'];
+    if (!status || !allowedStatuses.includes(status)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid affiliation status. Allowed values: ${allowedStatuses.join(', ')}`,
+      });
+    }
+
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    const affiliation = await prisma.hospitalDoctor.findUnique({
+      where: { id },
+      include: { doctor: true },
+    });
+
+    if (!affiliation) {
+      return res.status(404).json({ success: false, message: 'Affiliation record not found' });
+    }
+
+    if (req.user.role !== Role.SUPER_ADMIN && affiliation.hospitalId !== hospital.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: You cannot modify affiliation records for other hospitals',
+      });
+    }
+
+    const updated = await prisma.hospitalDoctor.update({
+      where: { id },
+      data: {
+        affiliationStatus: status,
+        ...(department !== undefined ? { department } : {}),
+        ...(notes !== undefined ? { notes } : {}),
+        lastVerifiedAt: new Date(),
+      },
+    });
+
+    // Notify doctor if linked user exists
+    if (affiliation.doctor?.userId) {
+      await dispatchNotification({
+        recipientId: affiliation.doctor.userId,
+        title: `Hospital Affiliation ${status === 'APPROVED' ? 'Approved' : 'Updated'}`,
+        message: `${hospital.name} has marked your affiliation as ${status.toLowerCase()}.`,
+        type: 'AFFILIATION_UPDATE',
+        priority: status === 'APPROVED' ? 'HIGH' : 'NORMAL',
+        doctorId: affiliation.doctorId,
+        hospitalId: hospital.id,
+        data: { affiliationId: id, hospitalId: hospital.id, status },
+      }).catch(() => {});
+    }
+
+    // Log admin activity
+    logAdminActivity(req.user.id, `DOCTOR_AFFILIATION_${status}`, {
+      targetType: 'DOCTOR',
+      targetId: affiliation.doctorId,
+      details: `Affiliation ${id} updated to ${status} for hospital ${hospital.name}`,
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: `Affiliation status successfully updated to ${status}`,
+      affiliation: updated,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to update affiliation' });
+  }
+});
+
+// POST /api/v1/hospitals/doctors/invite - Hospital admin invites and verifies a doctor
+router.post('/doctors/invite', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    const {
+      doctorId,
+      email,
+      name,
+      specialization,
+      registrationNumber,
+      registrationAuthority = 'Maharashtra Medical Council',
+      department,
+      consultationFee = 500,
+      qualifications,
+      experienceYears = 5,
+      notes,
+    } = req.body;
+
+    let targetDoctor: any = null;
+
+    if (doctorId) {
+      targetDoctor = await prisma.doctor.findUnique({ where: { id: doctorId } });
+    }
+
+    if (!targetDoctor && email) {
+      const user = await prisma.user.findUnique({ where: { email: String(email).trim().toLowerCase() } });
+      if (user) {
+        targetDoctor = await prisma.doctor.findFirst({ where: { userId: user.id } });
+      }
+    }
+
+    if (!targetDoctor && registrationNumber) {
+      targetDoctor = await prisma.doctor.findFirst({ where: { registrationNumber: String(registrationNumber).trim() } });
+    }
+
+    if (!targetDoctor) {
+      if (!name || !specialization) {
+        return res.status(400).json({
+          success: false,
+          message: 'Doctor not found. Please provide name and specialization to onboard a new doctor.',
+        });
+      }
+
+      targetDoctor = await prisma.doctor.create({
+        data: {
+          hospitalId: hospital.id,
+          name: String(name).trim(),
+          specialization: String(specialization).trim(),
+          qualifications: qualifications ? String(qualifications).trim() : 'MBBS, MD',
+          experienceYears: Number(experienceYears) || 5,
+          consultationFee: Number(consultationFee) || 500,
+          registrationNumber: registrationNumber ? String(registrationNumber).trim() : `MMC/${new Date().getFullYear()}/${Math.floor(1000 + Math.random() * 9000)}`,
+          registrationAuthority: String(registrationAuthority).trim(),
+          verificationStatus: 'VERIFIED_PARTNER',
+          bookingEnabled: true,
+          isActive: true,
+        },
+      });
+    }
+
+    // Create or update affiliation
+    let affiliation: any = await prisma.hospitalDoctor.findUnique({
+      where: {
+        hospitalId_doctorId: {
+          hospitalId: hospital.id,
+          doctorId: targetDoctor.id,
+        },
+      },
+    });
+
+    if (affiliation) {
+      affiliation = await prisma.hospitalDoctor.update({
+        where: { id: affiliation.id },
+        data: {
+          affiliationStatus: 'APPROVED',
+          affiliationSource: 'HOSPITAL_INVITE',
+          department: department ? String(department).trim() : targetDoctor.specialization,
+          notes: notes ? String(notes).trim() : affiliation.notes,
+          lastVerifiedAt: new Date(),
+        },
+      });
+    } else {
+      affiliation = await prisma.hospitalDoctor.create({
+        data: {
+          hospitalId: hospital.id,
+          doctorId: targetDoctor.id,
+          affiliationStatus: 'APPROVED',
+          affiliationSource: 'HOSPITAL_INVITE',
+          department: department ? String(department).trim() : targetDoctor.specialization,
+          notes: notes ? String(notes).trim() : `Doctor invited and verified by ${hospital.name}`,
+          lastVerifiedAt: new Date(),
+        },
+      });
+    }
+
+    // Notify doctor if user account linked
+    if (targetDoctor.userId) {
+      await dispatchNotification({
+        recipientId: targetDoctor.userId,
+        title: 'Hospital Affiliation Approved',
+        message: `You have been invited and verified as an affiliated practitioner at ${hospital.name}.`,
+        type: 'HOSPITAL_INVITE',
+        priority: 'HIGH',
+        doctorId: targetDoctor.id,
+        hospitalId: hospital.id,
+      }).catch(() => {});
+    }
+
+    logAdminActivity(req.user.id, 'DOCTOR_INVITE', {
+      targetType: 'DOCTOR',
+      targetId: targetDoctor.id,
+      hospitalId: hospital.id,
+      details: `Invited and verified Dr. ${targetDoctor.name} to ${hospital.name}`,
+    }).catch(() => {});
+
+    return res.status(201).json({
+      success: true,
+      status: 'success',
+      message: `Dr. ${targetDoctor.name} has been successfully invited and affiliated with ${hospital.name}.`,
+      doctor: targetDoctor,
+      affiliation,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to invite doctor' });
+  }
+});
+
+// GET /api/v1/hospitals/my-doctors - Hospital admin lists all doctors affiliated with or staffed at this hospital
+router.get('/my-doctors', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    // 1. Primary staff doctors
+    const staffDoctors = await prisma.doctor.findMany({
+      where: { hospitalId: hospital.id },
+      include: { slots: true },
+    });
+
+    // 2. Affiliated doctors
+    const affiliations = await prisma.hospitalDoctor.findMany({
+      where: { hospitalId: hospital.id },
+      include: { doctor: { include: { slots: true } } },
+    });
+
+    const doctorsMap = new Map<string, any>();
+
+    for (const doc of staffDoctors) {
+      doctorsMap.set(doc.id, {
+        ...doc,
+        affiliationType: 'PRIMARY_STAFF',
+        affiliationStatus: 'APPROVED',
+        department: doc.specialization,
+      });
+    }
+
+    for (const aff of affiliations) {
+      if (aff.doctor) {
+        const existing = doctorsMap.get(aff.doctor.id);
+        if (!existing) {
+          doctorsMap.set(aff.doctor.id, {
+            ...aff.doctor,
+            affiliationType: 'VISITING_CONSULTANT',
+            affiliationStatus: aff.affiliationStatus,
+            department: aff.department || aff.doctor.specialization,
+            affiliationId: aff.id,
+          });
+        }
+      }
+    }
+
+    const doctorsList = Array.from(doctorsMap.values());
+
+    return res.json({
+      success: true,
+      hospital: { id: hospital.id, name: hospital.name },
+      count: doctorsList.length,
+      doctors: doctorsList,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch hospital doctors' });
+  }
+});
+
+// PUT /api/v1/hospitals/doctors/:id - Hospital admin updates doctor status or department at their hospital
+router.put('/doctors/:id', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    const { id } = req.params;
+    const { department, isActive, bookingEnabled, notes } = req.body;
+
+    const doctor = await prisma.doctor.findUnique({ where: { id } });
+    if (!doctor) {
+      return res.status(404).json({ success: false, message: 'Doctor not found' });
+    }
+
+    // Verify relation
+    const affiliation = await prisma.hospitalDoctor.findUnique({
+      where: { hospitalId_doctorId: { hospitalId: hospital.id, doctorId: id } },
+    });
+
+    if (doctor.hospitalId !== hospital.id && !affiliation && req.user.role !== Role.SUPER_ADMIN) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Doctor is not affiliated with your hospital' });
+    }
+
+    let updatedDoctor = doctor;
+    if (doctor.hospitalId === hospital.id && (isActive !== undefined || bookingEnabled !== undefined)) {
+      updatedDoctor = await prisma.doctor.update({
+        where: { id },
+        data: {
+          ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
+          ...(bookingEnabled !== undefined ? { bookingEnabled: Boolean(bookingEnabled) } : {}),
+        },
+      });
+    }
+
+    if (affiliation && (department !== undefined || notes !== undefined)) {
+      await prisma.hospitalDoctor.update({
+        where: { id: affiliation.id },
+        data: {
+          ...(department !== undefined ? { department: String(department).trim() } : {}),
+          ...(notes !== undefined ? { notes: String(notes).trim() } : {}),
+          lastVerifiedAt: new Date(),
+        },
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: 'Doctor details updated successfully by hospital administrator',
+      doctor: updatedDoctor,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to update doctor' });
+  }
+});
+
+// DELETE /api/v1/hospitals/doctors/:id - Hospital admin removes doctor affiliation
+router.delete('/doctors/:id', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    const { id } = req.params;
+
+    const affiliation = await prisma.hospitalDoctor.findUnique({
+      where: { hospitalId_doctorId: { hospitalId: hospital.id, doctorId: id } },
+    });
+
+    if (affiliation) {
+      await prisma.hospitalDoctor.update({
+        where: { id: affiliation.id },
+        data: { affiliationStatus: 'SUSPENDED' },
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: 'Doctor affiliation successfully removed/suspended for this hospital',
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to remove doctor affiliation' });
+  }
+});
+
+// POST /api/v1/hospitals/doctors/:doctorId/slots - Hospital admin generates OPD consultation slot for associated doctor
+router.post('/doctors/:doctorId/slots', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    const { doctorId } = req.params;
+    const { date, startTime, endTime, maxPatients = 5, slotDurationMinutes = 15 } = req.body;
+
+    if (!date || !startTime || !endTime) {
+      return res.status(400).json({ success: false, message: 'date, startTime, and endTime are required' });
+    }
+
+    // Verify doctor exists and belongs to / is approved at this hospital
+    const doctor = await prisma.doctor.findUnique({ where: { id: doctorId } });
+    if (!doctor) {
+      return res.status(404).json({ success: false, message: 'Doctor not found' });
+    }
+
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const aff = await prisma.hospitalDoctor.findUnique({
+        where: { hospitalId_doctorId: { hospitalId: hospital.id, doctorId } },
+      });
+      const approvedAff = aff && aff.affiliationStatus === 'APPROVED';
+      if (doctor.hospitalId !== hospital.id && !approvedAff) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: You can only manage OPD slots for doctors affiliated with your hospital',
+          code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+        });
+      }
+    }
+
+    const slot = await prisma.doctorSlot.create({
+      data: {
+        doctorId,
+        date: String(date).trim(),
+        startTime: String(startTime).trim(),
+        endTime: String(endTime).trim(),
+        maxPatients: parseInt(String(maxPatients), 10) || 5,
+        slotDurationMinutes: parseInt(String(slotDurationMinutes), 10) || 15,
+        bookedCount: 0,
+        isBlocked: false,
+      },
+    });
+
+    return res.status(201).json({
+      success: true,
+      status: 'success',
+      message: `OPD consultation slot created for Dr. ${doctor.name} at ${hospital.name}`,
+      slot,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to create slot' });
+  }
+});
+
+// GET /api/v1/hospitals/doctors/:doctorId/slots - Hospital admin views slots for an associated doctor
+router.get('/doctors/:doctorId/slots', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const { doctorId } = req.params;
+    const doctor = await prisma.doctor.findUnique({ where: { id: doctorId } });
+    if (!doctor) {
+      return res.status(404).json({ success: false, message: 'Doctor not found' });
+    }
+
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const hospital = await getAdminHospital(req.user.id, req.user.role);
+      if (!hospital) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Hospital not found for administrator' });
+      }
+      const aff = await prisma.hospitalDoctor.findUnique({
+        where: { hospitalId_doctorId: { hospitalId: hospital.id, doctorId } },
+      });
+      const approvedAff = aff && aff.affiliationStatus === 'APPROVED';
+      if (doctor.hospitalId !== hospital.id && !approvedAff) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Doctor is not affiliated with your hospital',
+          code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+        });
+      }
+    }
+
+    const slots = await prisma.doctorSlot.findMany({
+      where: { doctorId },
+      orderBy: [{ date: 'asc' }, { startTime: 'asc' }],
+    });
+
+    return res.json({
+      success: true,
+      count: slots.length,
+      slots,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch doctor slots' });
+  }
+});
+
+// DELETE /api/v1/hospitals/slots/:slotId - Hospital admin blocks or deletes a slot
+router.delete('/slots/:slotId', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const { slotId } = req.params;
+    const slot = await prisma.doctorSlot.findUnique({ where: { id: slotId } });
+    if (!slot) {
+      return res.status(404).json({ success: false, message: 'Slot not found' });
+    }
+
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const hospital = await getAdminHospital(req.user.id, req.user.role);
+      if (!hospital) {
+        return res.status(403).json({ success: false, message: 'Forbidden: Hospital not found for administrator' });
+      }
+      const doctor = await prisma.doctor.findUnique({ where: { id: slot.doctorId } });
+      const aff = await prisma.hospitalDoctor.findUnique({
+        where: { hospitalId_doctorId: { hospitalId: hospital.id, doctorId: slot.doctorId } },
+      });
+      const approvedAff = aff && aff.affiliationStatus === 'APPROVED';
+      if (!doctor || (doctor.hospitalId !== hospital.id && !approvedAff)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: You cannot modify slots belonging to an unrelated hospital doctor',
+          code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+        });
+      }
+    }
+
+    await prisma.doctorSlot.update({
+      where: { id: slotId },
+      data: { isBlocked: true, blockedReason: 'Blocked by hospital administrator' },
+    });
+
+    return res.json({
+      success: true,
+      message: 'Consultation slot blocked by hospital administrator',
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to block slot' });
+  }
+});
+
+// GET /api/v1/hospitals/appointments - Hospital admin lists appointments booked at their hospital
+router.get('/appointments', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    const { status, date, doctorId } = req.query as { status?: string; date?: string; doctorId?: string };
+
+    const appointments = await prisma.appointment.findMany({
+      where: {
+        hospitalId: hospital.id,
+        ...(status ? { status: status as any } : {}),
+        ...(doctorId ? { doctorId } : {}),
+      },
+      include: {
+        doctor: true,
+        patient: { select: { id: true, name: true, phone: true, email: true } },
+        slot: true,
+        consultationRecord: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return res.json({
+      success: true,
+      hospital: { id: hospital.id, name: hospital.name },
+      count: appointments.length,
+      appointments,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch appointments' });
+  }
+});
+
+// PUT /api/v1/hospitals/appointments/:id/status - Hospital admin updates appointment status
+router.put('/appointments/:id/status', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ success: false, message: 'Forbidden: Hospital administrator access required' });
+  }
+
+  try {
+    const hospital = await getAdminHospital(req.user.id, req.user.role);
+    if (!hospital) {
+      return res.status(404).json({ success: false, message: 'Hospital not found for this administrator' });
+    }
+
+    const { id } = req.params;
+    const { status, cancellationReason, notes } = req.body;
+
+    const allowedStatuses = ['CONFIRMED', 'CHECKED_IN', 'IN_CONSULTATION', 'COMPLETED', 'CANCELLED', 'NO_SHOW'];
+    if (!status || !allowedStatuses.includes(status)) {
+      return res.status(400).json({ success: false, message: `Invalid status. Allowed: ${allowedStatuses.join(', ')}` });
+    }
+
+    const appointment = await prisma.appointment.findUnique({
+      where: { id },
+      include: { slot: true, doctor: true },
+    });
+
+    if (!appointment) {
+      return res.status(404).json({ success: false, message: 'Appointment not found' });
+    }
+
+    if (req.user.role !== Role.SUPER_ADMIN && appointment.hospitalId !== hospital.id) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Appointment belongs to another hospital' });
+    }
+
+    const updated = await prisma.appointment.update({
+      where: { id },
+      data: {
+        status: status as any,
+        ...(status === 'CONFIRMED' ? { confirmedAt: new Date() } : {}),
+        ...(status === 'CHECKED_IN' ? { checkedInAt: new Date() } : {}),
+        ...(status === 'COMPLETED' ? { completedAt: new Date() } : {}),
+        ...(status === 'CANCELLED' && cancellationReason ? { cancellationReason } : {}),
+        ...(notes ? { notes } : {}),
+      },
+    });
+
+    // Record audit log
+    await prisma.appointmentAuditLog.create({
+      data: {
+        appointmentId: id,
+        hospitalId: hospital.id,
+        doctorId: appointment.doctorId,
+        patientId: appointment.patientId,
+        action: status,
+        previousStatus: appointment.status,
+        newStatus: status as any,
+        actorId: req.user.id,
+        actorRole: Role.ADMIN_HOSPITAL,
+        actorName: req.user.name,
+        reason: cancellationReason || notes || `Hospital staff updated status to ${status}`,
+      },
+    }).catch(() => {});
+
+    // Notify patient
+    const io = getIO();
+    if (io) {
+      io.to(`patient:${appointment.patientId}`).emit('appointment:status_update', {
+        appointmentId: id,
+        status,
+        tokenString: appointment.tokenString,
+        doctorName: appointment.doctor?.name,
+        hospitalName: hospital.name,
+      });
+    }
+
+    await dispatchNotification({
+      recipientId: appointment.patientId,
+      title: `Appointment ${status}`,
+      message: `Your appointment at ${hospital.name} with Dr. ${appointment.doctor?.name || 'Practitioner'} is now marked as ${status.toLowerCase()}.`,
+      type: 'APPOINTMENT_STATUS_UPDATE',
+      priority: status === 'CONFIRMED' ? 'HIGH' : 'NORMAL',
+      entityType: 'APPOINTMENT',
+      entityId: id,
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: `Appointment status updated to ${status}`,
+      appointment: updated,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to update appointment' });
+  }
+});
+
+// -------------------------------------------------------------
 // Hospital Operations & Bed Management Endpoints
 // -------------------------------------------------------------
 
@@ -1525,18 +2226,14 @@ router.post('/beds', authenticate, async (req: AuthRequest, res) => {
 
     const io = getIO();
     if (io) {
-      io.to('hospital_room').emit('hospital:bed_updated', result);
-      io.emit('hospital:bed_updated', result);
-      io.to('hospital_room').emit('hospital:capacity_updated', {
+      io.to(`hospital:${hospital.id}`).emit('hospital:bed_updated', result);
+      const capacityPayload = {
         hospitalId: hospital.id,
         availableBeds: prevAvail + 1,
         totalBeds: prevTotal + 1,
-      });
-      io.emit('hospital:capacity_updated', {
-        hospitalId: hospital.id,
-        availableBeds: prevAvail + 1,
-        totalBeds: prevTotal + 1,
-      });
+      };
+      io.to(`hospital:${hospital.id}`).emit('hospital:capacity_updated', capacityPayload);
+      io.to('hospital_room').emit('hospital:capacity_updated', capacityPayload);
     }
 
     return res.status(201).json(result);
@@ -1669,16 +2366,13 @@ router.put('/beds/:id', authenticate, async (req: AuthRequest, res) => {
     const io = getIO();
     if (io) {
       const availCount = await prisma.hospitalBed.count({ where: { hospitalId: bed.hospitalId, status: BedStatus.AVAILABLE } });
-      io.to('hospital_room').emit('hospital:bed_updated', updatedBed);
-      io.emit('hospital:bed_updated', updatedBed);
-      io.to('hospital_room').emit('hospital:capacity_updated', {
+      io.to(`hospital:${bed.hospitalId}`).emit('hospital:bed_updated', updatedBed);
+      const capacityPayload = {
         hospitalId: bed.hospitalId,
         availableBeds: availCount,
-      });
-      io.emit('hospital:capacity_updated', {
-        hospitalId: bed.hospitalId,
-        availableBeds: availCount,
-      });
+      };
+      io.to(`hospital:${bed.hospitalId}`).emit('hospital:capacity_updated', capacityPayload);
+      io.to('hospital_room').emit('hospital:capacity_updated', capacityPayload);
     }
 
     // Record activity log for super admin monitoring
@@ -1772,7 +2466,10 @@ router.delete('/beds/:id', authenticate, async (req: AuthRequest, res) => {
 
     const io = getIO();
     if (io) {
-      io.to('hospital_room').emit('hospital:bed_deleted', { bedId: id });
+      io.to(`hospital:${bed.hospitalId}`).emit('hospital:bed_deleted', {
+        bedId: id,
+        hospitalId: bed.hospitalId,
+      });
     }
 
     return res.json({ success: true, message: `Bed ${bed.bedNumber} successfully deleted` });
@@ -1842,8 +2539,7 @@ router.post('/beds/:id/clean', authenticate, async (req: AuthRequest, res) => {
 
     const io = getIO();
     if (io) {
-      io.to('hospital_room').emit('hospital:bed_updated', updatedBed);
-      io.emit('hospital:bed_updated', updatedBed);
+      io.to(`hospital:${bed.hospitalId}`).emit('hospital:bed_updated', updatedBed);
     }
 
     return res.json(updatedBed);
@@ -1868,8 +2564,6 @@ router.get('/bookings', authenticate, async (req: AuthRequest, res) => {
       return res.status(404).json({ message: 'Hospital not found' });
     }
 
-    await ensureHospitalBeds(hospital.id);
-
     const bookings = await prisma.hospitalBooking.findMany({
       where: { hospitalId: hospital.id },
       include: {
@@ -1889,6 +2583,18 @@ router.get('/bookings', authenticate, async (req: AuthRequest, res) => {
 
 // Create new admission / booking (Admin walk-in or Patient booking)
 router.post('/bookings', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user) {
+    return res.status(401).json({ message: 'Unauthorized' });
+  }
+
+  const userRole = req.user.role as Role;
+  if (userRole !== Role.PATIENT && userRole !== Role.ADMIN_HOSPITAL && userRole !== Role.SUPER_ADMIN) {
+    return res.status(403).json({
+      message: 'Forbidden: Only patients, hospital admins, or super admins can submit bed bookings or admissions',
+      code: 'FORBIDDEN_BOOKING_CREATE',
+    });
+  }
+
   const {
     hospitalId,
     patientName,
@@ -1905,8 +2611,25 @@ router.post('/bookings', authenticate, async (req: AuthRequest, res) => {
 
   try {
     let targetHospitalId = hospitalId;
-    if (!targetHospitalId) {
-      const hospital = await getAdminHospital(req.user!.id, req.user!.role as Role);
+    const effectiveAssignedBedId = userRole === Role.PATIENT ? null : (assignedBedId || null);
+
+    if (userRole === Role.ADMIN_HOSPITAL) {
+      const adminHospital = await getAdminHospital(req.user.id, userRole);
+      if (!adminHospital) {
+        return res.status(403).json({
+          message: 'Forbidden: Hospital administrator is not linked to a hospital',
+          code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+        });
+      }
+      if (hospitalId && hospitalId !== adminHospital.id) {
+        return res.status(403).json({
+          message: 'Forbidden: Cannot create bookings or admissions for another hospital',
+          code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+        });
+      }
+      targetHospitalId = adminHospital.id;
+    } else if (userRole === Role.SUPER_ADMIN && !targetHospitalId) {
+      const hospital = await getAdminHospital(req.user.id, userRole);
       if (hospital) targetHospitalId = hospital.id;
     }
 
@@ -1924,8 +2647,8 @@ router.post('/bookings', authenticate, async (req: AuthRequest, res) => {
 
     const booking = await prisma.$transaction(async (tx) => {
       // Requirement 12 & 13: Atomic reservation check if bed is designated
-      if (assignedBedId) {
-        const targetBed = await tx.hospitalBed.findUnique({ where: { id: assignedBedId } });
+      if (effectiveAssignedBedId) {
+        const targetBed = await tx.hospitalBed.findUnique({ where: { id: effectiveAssignedBedId } });
         if (!targetBed) {
           const err: any = new Error('Selected bed does not exist');
           err.status = 404;
@@ -1947,7 +2670,7 @@ router.post('/bookings', authenticate, async (req: AuthRequest, res) => {
       const newBooking = await tx.hospitalBooking.create({
         data: {
           hospitalId: targetHospitalId,
-          patientId: req.user?.role === Role.PATIENT ? req.user.id : null,
+          patientId: userRole === Role.PATIENT ? req.user!.id : null,
           patientName: patientName || req.user?.name || 'Walk-in Patient',
           patientPhone: patientPhone || '+15550000',
           bookingType: (bookingType as BookingType) || BookingType.EMERGENCY_ADMISSION,
@@ -1956,17 +2679,17 @@ router.post('/bookings', authenticate, async (req: AuthRequest, res) => {
           scheduledDate: scheduledDate ? new Date(scheduledDate) : new Date(),
           triageLevel: (triageLevel as TriageLevel) || TriageLevel.YELLOW_URGENT,
           symptoms: symptoms || '',
-          assignedBedId: assignedBedId || null,
+          assignedBedId: effectiveAssignedBedId,
           notes: notes || '',
-          status: assignedBedId ? BookingStatus.ADMITTED : BookingStatus.CONFIRMED,
+          status: effectiveAssignedBedId ? BookingStatus.ADMITTED : BookingStatus.CONFIRMED,
         },
         include: { assignedBed: true, hospital: true },
       });
 
       // If a bed was designated immediately, mark it as OCCUPIED and log audit trail
-      if (assignedBedId) {
+      if (effectiveAssignedBedId) {
         const updatedBed = await tx.hospitalBed.update({
-          where: { id: assignedBedId },
+          where: { id: effectiveAssignedBedId },
           data: {
             status: BedStatus.OCCUPIED,
             patientName: newBooking.patientName,
@@ -2011,13 +2734,35 @@ router.post('/bookings', authenticate, async (req: AuthRequest, res) => {
 
     const io = getIO();
     if (io) {
-      io.to('hospital_room').emit('hospital:booking_created', booking);
-      if (assignedBedId) {
-        io.to('hospital_room').emit('hospital:capacity_updated', {
+      io.to(`hospital:${targetHospitalId}`).emit('hospital:booking_created', booking);
+      if (booking.patientId) {
+        io.to(`patient:${booking.patientId}`).emit('hospital:booking_created', booking);
+      }
+      if (effectiveAssignedBedId) {
+        const capacityPayload = {
           hospitalId: targetHospitalId,
           availableBeds: await prisma.hospitalBed.count({ where: { hospitalId: targetHospitalId, status: BedStatus.AVAILABLE } }),
-        });
+        };
+        io.to(`hospital:${targetHospitalId}`).emit('hospital:capacity_updated', capacityPayload);
+        io.to('hospital_room').emit('hospital:capacity_updated', capacityPayload);
       }
+    }
+
+    if (booking.patientId) {
+      await dispatchNotification({
+        recipientId: booking.patientId,
+        recipientRole: Role.PATIENT,
+        title: booking.assignedBedId ? 'Hospital Bed Admitted' : 'Hospital Bed Request Confirmed',
+        message: `Your admission request at ${booking.hospital?.name || targetHospital.name} is ${booking.status.toLowerCase()}.`,
+        type: 'HOSPITAL_BOOKING_UPDATE',
+        priority: 'NORMAL',
+        eventSource: 'hospital_booking',
+        entityType: 'HOSPITAL_BOOKING',
+        entityId: booking.id,
+        hospitalId: targetHospitalId,
+        data: { bookingId: booking.id, hospitalId: targetHospitalId, status: booking.status },
+        idempotencyKey: `hospital-booking-created-${booking.id}`,
+      }).catch(() => {});
     }
 
     return res.status(201).json(booking);
@@ -2220,11 +2965,16 @@ router.put('/bookings/:id/status', authenticate, async (req: AuthRequest, res) =
 
     const io = getIO();
     if (io) {
-      io.to('hospital_room').emit('hospital:booking_updated', updated);
-      io.to('hospital_room').emit('hospital:capacity_updated', {
+      io.to(`hospital:${booking.hospitalId}`).emit('hospital:booking_updated', updated);
+      if (updated.patientId) {
+        io.to(`patient:${updated.patientId}`).emit('hospital:booking_updated', updated);
+      }
+      const capacityPayload = {
         hospitalId: booking.hospitalId,
         availableBeds: await prisma.hospitalBed.count({ where: { hospitalId: booking.hospitalId, status: BedStatus.AVAILABLE } }),
-      });
+      };
+      io.to(`hospital:${booking.hospitalId}`).emit('hospital:capacity_updated', capacityPayload);
+      io.to('hospital_room').emit('hospital:capacity_updated', capacityPayload);
     }
 
     await logAdminActivity(req.user!.id, 'PATIENT_ADMISSION_UPDATED', {
@@ -2234,6 +2984,23 @@ router.put('/bookings/:id/status', authenticate, async (req: AuthRequest, res) =
       assignedBedId: updated.assignedBedId || undefined,
       doctorName: updated.doctorName || undefined,
     });
+
+    if (updated.patientId && status) {
+      await dispatchNotification({
+        recipientId: updated.patientId,
+        recipientRole: Role.PATIENT,
+        title: 'Hospital Admission Update',
+        message: `Your hospital bed request at ${updated.hospital?.name || hospital?.name || 'the hospital'} was updated to ${updated.status}.`,
+        type: 'HOSPITAL_BOOKING_UPDATE',
+        priority: 'NORMAL',
+        eventSource: 'hospital_booking',
+        entityType: 'HOSPITAL_BOOKING',
+        entityId: updated.id,
+        hospitalId: updated.hospitalId,
+        data: { bookingId: updated.id, hospitalId: updated.hospitalId, status: updated.status },
+        idempotencyKey: `hospital-booking-status-${updated.id}-${updated.status}`,
+      }).catch(() => {});
+    }
 
     return res.json(updated);
   } catch (error: any) {
@@ -2269,9 +3036,9 @@ router.post('/requests/:id/assign-bay', authenticate, async (req: AuthRequest, r
 
     if (req.user.role === Role.ADMIN_HOSPITAL) {
       const adminHospital = await getAdminHospital(req.user.id, req.user.role);
-      if (!adminHospital || (request.hospitalId && request.hospitalId !== adminHospital.id)) {
+      if (!adminHospital || !request.hospitalId || request.hospitalId !== adminHospital.id) {
         return res.status(403).json({
-          message: 'Forbidden: You cannot assign emergency bays for another hospital',
+          message: 'Forbidden: You cannot assign emergency bays for an unrelated or unassigned hospital request',
           code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
         });
       }
@@ -2363,8 +3130,8 @@ router.post('/requests/:id/assign-bay', authenticate, async (req: AuthRequest, r
     broadcastToPatient(request.patientId, 'hospital:bay_assigned', payload);
 
     const io = getIO();
-    if (io) {
-      io.to('hospital_room').emit('hospital:bay_assigned', payload);
+    if (io && request.hospitalId) {
+      io.to(`hospital:${request.hospitalId}`).emit('hospital:bay_assigned', payload);
     }
 
     await logAdminActivity(req.user!.id, 'EMERGENCY_BAY_ALLOCATED', {
@@ -2382,6 +3149,503 @@ router.post('/requests/:id/assign-bay', authenticate, async (req: AuthRequest, r
       message: error.message || 'Failed to assign ER bay',
       code: error.code,
     });
+  }
+});
+
+// List inbound emergencies and hospital notifications (strictly scoped to hospital tenant)
+router.get('/emergencies', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({
+      message: 'Forbidden: Hospital administrator access required',
+      code: 'FORBIDDEN_HOSPITAL_EMERGENCIES',
+    });
+  }
+
+  try {
+    let scopedHospitalId: string | undefined;
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const adminHospital = await prisma.hospital.findUnique({ where: { adminUserId: req.user.id } });
+      if (!adminHospital) {
+        return res.status(404).json({ message: 'No hospital profile linked to this administrator account' });
+      }
+      scopedHospitalId = adminHospital.id;
+    } else if (typeof req.query.hospitalId === 'string' && req.query.hospitalId.trim()) {
+      scopedHospitalId = req.query.hospitalId.trim();
+    }
+
+    const whereClause: any = {};
+    if (scopedHospitalId) whereClause.hospitalId = scopedHospitalId;
+
+    const requests = await prisma.emergencyRequest.findMany({
+      where: whereClause,
+      include: {
+        patient: {
+          select: { id: true, name: true, phone: true, email: true, patientProfile: true },
+        },
+        driver: {
+          select: { id: true, name: true, phone: true },
+        },
+        ambulance: true,
+        hospital: true,
+        trip: true,
+        events: true,
+        hospitalNotifications: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const terminalStatuses = new Set<string>([
+      RequestStatus.COMPLETED,
+      RequestStatus.CANCELLED,
+      RequestStatus.REJECTED,
+      RequestStatus.NO_ELIGIBLE_AMBULANCE,
+      RequestStatus.FAILED,
+    ]);
+
+    const sanitizedRequests = requests.map((r: any) => {
+      const profile = r.patient?.patientProfile || null;
+      const allowProfile = profile && profile.shareMedicalProfileWithEmergency !== false && !terminalStatuses.has(r.status);
+      return {
+        ...r,
+        patient: r.patient
+          ? {
+              id: r.patient.id,
+              name: r.patient.name,
+              phone: r.patient.phone || null,
+              email: r.patient.email || null,
+              patientProfile: allowProfile
+                ? {
+                    bloodGroup: profile.bloodGroup || null,
+                    allergies: profile.allergies || null,
+                    medicalConditions: profile.medicalConditions || null,
+                    medications: profile.medications || null,
+                    emergencyContactName: profile.emergencyContactName || null,
+                    emergencyContactPhone: profile.emergencyContactPhone || null,
+                  }
+                : null,
+            }
+          : null,
+      };
+    });
+
+    const notifications = scopedHospitalId
+      ? await prisma.hospitalNotification.findMany({
+          where: { hospitalId: scopedHospitalId },
+          orderBy: { createdAt: 'desc' },
+          take: 50,
+        })
+      : [];
+
+    const historyRequests = sanitizedRequests.filter(
+      (r: any) => terminalStatuses.has(r.status) || r.hospitalHandoverStatus === 'HANDOVER_COMPLETE' || r.hospitalHandoverStatus === 'ADMITTED'
+    );
+    const activeRequests = sanitizedRequests.filter(
+      (r: any) => !terminalStatuses.has(r.status) && r.hospitalHandoverStatus !== 'HANDOVER_COMPLETE' && r.hospitalHandoverStatus !== 'ADMITTED'
+    );
+
+    return res.json({
+      hospitalId: scopedHospitalId || null,
+      requests: sanitizedRequests,
+      activeRequests,
+      historyRequests,
+      notifications,
+      summary: {
+        active: sanitizedRequests.filter((r: any) => !terminalStatuses.has(r.status)).length,
+        acknowledged: sanitizedRequests.filter((r: any) => Boolean(r.hospitalAcknowledgedAt) && !terminalStatuses.has(r.status)).length,
+        arrivedAtEr: sanitizedRequests.filter((r: any) => r.status === RequestStatus.AT_DESTINATION || r.hospitalHandoverStatus === 'ARRIVED_AT_ER').length,
+        completed: sanitizedRequests.filter((r: any) => r.status === RequestStatus.COMPLETED).length,
+        unreadNotifications: notifications.filter((n: any) => n.status === 'UNACKNOWLEDGED' || n.status === 'UNREAD').length,
+      },
+    });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Failed to load hospital emergencies' });
+  }
+});
+
+// Hospital acknowledges receipt/readiness for an inbound emergency
+router.post('/requests/:id/acknowledge', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ message: 'Forbidden: Only hospital admins can acknowledge emergencies' });
+  }
+
+  const { id } = req.params;
+  const { notes } = req.body || {};
+
+  try {
+    const request = await prisma.emergencyRequest.findUnique({
+      where: { id },
+      include: { patient: true, driver: true, hospital: true, trip: true },
+    });
+
+    if (!request) {
+      return res.status(404).json({ message: 'Emergency request not found' });
+    }
+
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const adminHospital = await prisma.hospital.findUnique({ where: { adminUserId: req.user.id } });
+      if (!adminHospital || request.hospitalId !== adminHospital.id) {
+        return res.status(403).json({
+          message: 'Forbidden: You cannot acknowledge an emergency belonging to another hospital',
+          code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+        });
+      }
+    }
+
+    const now = new Date();
+    const updated = await prisma.$transaction(async (tx: any) => {
+      const reqUpdated = await tx.emergencyRequest.update({
+        where: { id },
+        data: {
+          hospitalAcknowledgedAt: request.hospitalAcknowledgedAt || now,
+          hospitalAcknowledgedBy: req.user!.id,
+          hospitalHandoverStatus: request.hospitalHandoverStatus === 'ARRIVED_AT_ER' || request.hospitalHandoverStatus === 'HANDOVER_COMPLETE'
+            ? request.hospitalHandoverStatus
+            : 'ACKNOWLEDGED',
+        },
+        include: { patient: true, driver: true, hospital: true, trip: true },
+      });
+
+      if (tx.hospitalNotification && request.hospitalId) {
+        await tx.hospitalNotification.updateMany({
+          where: { requestId: id, hospitalId: request.hospitalId },
+          data: { status: 'ACKNOWLEDGED', acknowledgedAt: now, acknowledgedById: req.user!.id },
+        });
+      }
+
+      await tx.emergencyEvent.create({
+        data: {
+          requestId: id,
+          tripId: request.trip?.id || null,
+          eventType: 'HOSPITAL_ACKNOWLEDGED',
+          actorId: req.user!.id,
+          actorRole: req.user!.role,
+          previousState: request.hospitalHandoverStatus || 'PENDING_ACKNOWLEDGEMENT',
+          newState: 'ACKNOWLEDGED',
+          metadata: JSON.stringify({ notes: notes || null, acknowledgedBy: req.user!.name }),
+          isDemo: request.isDemo,
+        },
+      });
+
+      return reqUpdated;
+    });
+
+    const ackPayload = {
+      requestId: id,
+      tripId: request.trip?.id || null,
+      hospitalId: request.hospitalId,
+      hospitalName: request.hospital?.name || 'Destination Hospital',
+      acknowledgedAt: updated.hospitalAcknowledgedAt,
+      acknowledgedBy: req.user.name || 'ER Desk',
+      handoverStatus: updated.hospitalHandoverStatus,
+      notes: notes || null,
+    };
+
+    emitEmergencyEvent(
+      'hospital_acknowledged',
+      {
+        patientId: request.patientId,
+        driverId: request.driverId,
+        hospitalId: request.hospitalId,
+        operatorId: request.operatorId,
+        requestId: id,
+      },
+      ackPayload
+    );
+
+    if (request.hospitalId) {
+      broadcastToHospitalScoped(request.hospitalId, 'hospital:emergency_acknowledged', ackPayload);
+    }
+
+    await dispatchNotification({
+      recipientId: request.patientId,
+      recipientRole: Role.PATIENT,
+      title: 'Hospital ER Team Ready',
+      message: `${ackPayload.hospitalName} has acknowledged your emergency and is preparing to receive you.`,
+      type: 'HOSPITAL_ACKNOWLEDGED',
+      priority: 'HIGH',
+      entityType: 'EMERGENCY_REQUEST',
+      entityId: id,
+      hospitalId: request.hospitalId || undefined,
+      idempotencyKey: `hospital-ack-patient-${id}`,
+    }).catch(() => {});
+
+    if (request.driverId) {
+      await dispatchNotification({
+        recipientId: request.driverId,
+        recipientRole: Role.DRIVER,
+        title: 'Receiving Hospital Acknowledged',
+        message: `${ackPayload.hospitalName} confirmed ER readiness for SOS #${id.slice(0, 8)}.`,
+        type: 'HOSPITAL_ACKNOWLEDGED',
+        priority: 'HIGH',
+        entityType: 'EMERGENCY_REQUEST',
+        entityId: id,
+        hospitalId: request.hospitalId || undefined,
+        idempotencyKey: `hospital-ack-driver-${id}`,
+      }).catch(() => {});
+    }
+
+    return res.json({ success: true, request: updated, acknowledgment: ackPayload });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Failed to acknowledge emergency' });
+  }
+});
+
+// Hospital rejects / diverts an incoming emergency request (e.g. at capacity, diversion, bypass)
+router.post('/requests/:id/reject', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ message: 'Forbidden: Only hospital admins can reject/divert emergencies' });
+  }
+
+  const { id } = req.params;
+  const { reason = 'Hospital at capacity / Diversion', notes = '' } = req.body || {};
+
+  try {
+    const request = await prisma.emergencyRequest.findUnique({
+      where: { id },
+      include: { patient: true, driver: true, hospital: true, trip: true, ambulance: true },
+    });
+
+    if (!request) {
+      return res.status(404).json({ message: 'Emergency request not found' });
+    }
+
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const adminHospital = await prisma.hospital.findUnique({ where: { adminUserId: req.user.id } });
+      if (!adminHospital || request.hospitalId !== adminHospital.id) {
+        return res.status(403).json({
+          message: 'Forbidden: You cannot reject an emergency assigned to another hospital',
+          code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+        });
+      }
+    }
+
+    const now = new Date();
+    const updated = await prisma.$transaction(async (tx: any) => {
+      const reqUpdated = await tx.emergencyRequest.update({
+        where: { id },
+        data: {
+          hospitalHandoverStatus: 'REJECTED',
+        },
+        include: { patient: true, driver: true, hospital: true, trip: true, ambulance: true },
+      });
+
+      if (tx.hospitalNotification && request.hospitalId) {
+        await tx.hospitalNotification.updateMany({
+          where: { requestId: id, hospitalId: request.hospitalId },
+          data: { status: 'REJECTED' },
+        });
+      }
+
+      await tx.emergencyEvent.create({
+        data: {
+          requestId: id,
+          tripId: request.trip?.id || null,
+          eventType: 'HOSPITAL_REJECTED',
+          actorId: req.user!.id,
+          actorRole: req.user!.role,
+          previousState: request.hospitalHandoverStatus || 'PENDING_ACKNOWLEDGEMENT',
+          newState: 'REJECTED',
+          metadata: JSON.stringify({ reason, notes, rejectedBy: req.user!.name }),
+          isDemo: request.isDemo,
+        },
+      });
+
+      return reqUpdated;
+    });
+
+    const rejectPayload = {
+      requestId: id,
+      tripId: request.trip?.id || null,
+      hospitalId: request.hospitalId,
+      hospitalName: request.hospital?.name || 'Destination Hospital',
+      rejectedAt: now,
+      rejectedBy: req.user.name || 'ER Desk',
+      reason,
+      handoverStatus: 'REJECTED',
+    };
+
+    emitEmergencyEvent(
+      'hospital_rejected',
+      {
+        patientId: request.patientId,
+        driverId: request.driverId,
+        hospitalId: request.hospitalId,
+        operatorId: request.operatorId,
+        requestId: id,
+      },
+      rejectPayload
+    );
+
+    if (request.hospitalId) {
+      broadcastToHospitalScoped(request.hospitalId, 'hospital:emergency_rejected', rejectPayload);
+    }
+
+    if (request.driverId) {
+      await dispatchNotification({
+        recipientId: request.driverId,
+        recipientRole: Role.DRIVER,
+        title: 'Receiving Hospital Diverted',
+        message: `${rejectPayload.hospitalName} cannot accept patient due to: ${reason}. Please divert to alternate facility.`,
+        type: 'HOSPITAL_REJECTED',
+        priority: 'CRITICAL',
+        entityType: 'EMERGENCY_REQUEST',
+        entityId: id,
+        hospitalId: request.hospitalId || undefined,
+        idempotencyKey: `hospital-reject-driver-${id}`,
+      }).catch(() => {});
+    }
+
+    await dispatchNotification({
+      recipientId: request.patientId,
+      recipientRole: Role.PATIENT,
+      title: 'Hospital Diverted',
+      message: `${rejectPayload.hospitalName} has initiated emergency diversion (${reason}). Paramedic team is rerouting to an alternate hospital.`,
+      type: 'HOSPITAL_REJECTED',
+      priority: 'HIGH',
+      entityType: 'EMERGENCY_REQUEST',
+      entityId: id,
+      hospitalId: request.hospitalId || undefined,
+      idempotencyKey: `hospital-reject-patient-${id}`,
+    }).catch(() => {});
+
+    return res.json({ success: true, message: 'Emergency request rejected / diversion initiated', request: updated, rejection: rejectPayload });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Failed to reject emergency' });
+  }
+});
+
+// Hospital updates patient arrival / clinical handover status and optionally completes the trip
+router.post('/requests/:id/handover', authenticate, async (req: AuthRequest, res) => {
+  if (!req.user || (req.user.role !== Role.ADMIN_HOSPITAL && req.user.role !== Role.SUPER_ADMIN)) {
+    return res.status(403).json({ message: 'Forbidden: Only hospital admins can update handover status' });
+  }
+
+  const { id } = req.params;
+  const { handoverStatus = 'HANDOVER_COMPLETE', notes, completeTrip = true } = req.body || {};
+  const allowedHandoverStates = ['ARRIVED_AT_ER', 'HANDOVER_COMPLETE', 'ADMITTED'];
+  if (!allowedHandoverStates.includes(handoverStatus)) {
+    return res.status(400).json({
+      message: `Invalid handoverStatus. Allowed values: ${allowedHandoverStates.join(', ')}`,
+      code: 'INVALID_HANDOVER_STATUS',
+    });
+  }
+
+  try {
+    const request = await prisma.emergencyRequest.findUnique({
+      where: { id },
+      include: { trip: true, hospital: true },
+    });
+
+    if (!request) {
+      return res.status(404).json({ message: 'Emergency request not found' });
+    }
+
+    if (req.user.role === Role.ADMIN_HOSPITAL) {
+      const adminHospital = await prisma.hospital.findUnique({ where: { adminUserId: req.user.id } });
+      if (!adminHospital || request.hospitalId !== adminHospital.id) {
+        return res.status(403).json({
+          message: 'Forbidden: You cannot update handover for another hospital',
+          code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+        });
+      }
+    }
+
+    const shouldComplete = (handoverStatus === 'HANDOVER_COMPLETE' || handoverStatus === 'ADMITTED') && completeTrip !== false;
+    const now = new Date();
+
+    const updated = await prisma.$transaction(async (tx: any) => {
+      const reqUpdateData: any = {
+        hospitalAcknowledgedAt: request.hospitalAcknowledgedAt || now,
+        hospitalAcknowledgedBy: request.hospitalAcknowledgedBy || req.user!.id,
+        hospitalHandoverStatus: handoverStatus,
+      };
+      if (handoverStatus === 'ARRIVED_AT_ER' && !shouldComplete) {
+        reqUpdateData.status = RequestStatus.AT_DESTINATION;
+      }
+      if (shouldComplete) {
+        reqUpdateData.status = RequestStatus.COMPLETED;
+        reqUpdateData.completedAt = now;
+      }
+
+      const reqUpdated = await tx.emergencyRequest.update({
+        where: { id },
+        data: reqUpdateData,
+        include: { hospital: true, driver: true, ambulance: true, trip: true },
+      });
+
+      if (request.trip) {
+        await tx.emergencyTrip.update({
+          where: { id: request.trip.id },
+          data: {
+            status: shouldComplete ? TripLifecycleStatus.COMPLETED : TripLifecycleStatus.AT_DESTINATION,
+            completedAt: shouldComplete ? now : request.trip.completedAt,
+          },
+        });
+      }
+
+      if (shouldComplete && request.ambulanceId) {
+        await tx.ambulance.update({
+          where: { id: request.ambulanceId },
+          data: { isAvailable: true },
+        }).catch(() => {});
+      }
+
+      if (tx.hospitalNotification && request.hospitalId) {
+        await tx.hospitalNotification.updateMany({
+          where: { requestId: id, hospitalId: request.hospitalId },
+          data: {
+            status: shouldComplete ? 'COMPLETED' : 'ACKNOWLEDGED',
+            handoverStatus,
+          },
+        });
+      }
+
+      await tx.emergencyEvent.create({
+        data: {
+          requestId: id,
+          tripId: request.trip?.id || null,
+          eventType: `HOSPITAL_${handoverStatus}`,
+          actorId: req.user!.id,
+          actorRole: req.user!.role,
+          previousState: request.hospitalHandoverStatus || request.status,
+          newState: shouldComplete ? RequestStatus.COMPLETED : handoverStatus,
+          metadata: JSON.stringify({ handoverStatus, notes: notes || null, completedTrip: shouldComplete }),
+          isDemo: request.isDemo,
+        },
+      });
+
+      return reqUpdated;
+    });
+
+    const targets = {
+      patientId: request.patientId,
+      driverId: request.driverId,
+      hospitalId: request.hospitalId,
+      operatorId: request.operatorId,
+      requestId: id,
+    };
+
+    if (shouldComplete) {
+      emitEmergencyEvent('emergency_completed', targets, {
+        requestId: id,
+        tripId: request.trip?.id || null,
+        status: RequestStatus.COMPLETED,
+        handoverStatus,
+        hospitalName: request.hospital?.name || 'Hospital ER',
+        completedAt: now.toISOString(),
+      });
+    } else {
+      emitEmergencyEvent('hospital_acknowledged', targets, {
+        requestId: id,
+        tripId: request.trip?.id || null,
+        handoverStatus,
+        hospitalName: request.hospital?.name || 'Hospital ER',
+      });
+    }
+
+    return res.json({ success: true, request: updated, handoverStatus, completed: shouldComplete });
+  } catch (error: any) {
+    return res.status(500).json({ message: error.message || 'Failed to record emergency handover' });
   }
 });
 

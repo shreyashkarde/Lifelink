@@ -473,7 +473,7 @@ async function main() {
   // Demo Driver User & Profile
   const driverUser = await prisma.user.upsert({
     where: { email: 'driver.anil@lifelink.com' },
-    update: { role: Role.DRIVER, isActive: true },
+    update: { role: Role.DRIVER, isActive: true, hospitalId: 'hosp-gmch-nagpur' },
     create: {
       id: 'user-driver-anil-dev',
       name: 'Anil Patil',
@@ -481,6 +481,7 @@ async function main() {
       passwordHash: commonPasswordHash,
       role: Role.DRIVER,
       phone: '+919876543204',
+      hospitalId: 'hosp-gmch-nagpur',
       isActive: true,
     },
   });
@@ -515,7 +516,9 @@ async function main() {
       isAvailable: true,
       currentLat: 21.1293,
       currentLng: 79.0967,
+      lastUpdated: new Date(),
       verificationState: VerificationState.VERIFIED,
+      verificationStatus: 'APPROVED',
     },
     create: {
       id: 'amb-gmch-als-1',
@@ -526,7 +529,9 @@ async function main() {
       isAvailable: true,
       currentLat: 21.1293,
       currentLng: 79.0967,
+      lastUpdated: new Date(),
       verificationState: VerificationState.VERIFIED,
+      verificationStatus: 'APPROVED',
     },
   });
 
@@ -642,6 +647,157 @@ async function main() {
         },
       });
     }
+  }
+
+  if (process.env.NODE_ENV !== 'production') {
+    console.log('[LifeLink Seed] Seeding isolated local demo patient & driver (non-production only)...');
+    await prisma.user.upsert({
+      where: { email: 'demo.patient@lifelink.test' },
+      update: { name: 'Demo Patient (Nagpur)', role: Role.PATIENT, isActive: true, isEmailVerified: true },
+      create: {
+        id: 'user-demo-patient-local',
+        name: 'Demo Patient (Nagpur)',
+        email: 'demo.patient@lifelink.test',
+        passwordHash: commonPasswordHash,
+        role: Role.PATIENT,
+        phone: '+919900000101',
+        isEmailVerified: true,
+        isPhoneVerified: true,
+        isActive: true,
+        patientProfile: {
+          create: {
+            bloodGroup: 'O+',
+            allergies: 'None (Demo Record)',
+            medicalNotes: 'Synthetic local demo patient — not real medical data.',
+          },
+        },
+      },
+    });
+
+    const demoFleetAdmin = await prisma.user.upsert({
+      where: { email: 'demo.fleet@lifelink.test' },
+      update: { role: Role.OPERATOR_ADMIN, isActive: true },
+      create: {
+        id: 'user-demo-fleet-admin-local',
+        name: 'Demo Fleet Admin',
+        email: 'demo.fleet@lifelink.test',
+        passwordHash: commonPasswordHash,
+        role: Role.OPERATOR_ADMIN,
+        isActive: true,
+      },
+    });
+
+    const demoOperator = await prisma.ambulanceOperator.upsert({
+      where: { id: 'operator-demo-nagpur-local' },
+      update: { verificationState: VerificationState.VERIFIED, isDemo: true },
+      create: {
+        id: 'operator-demo-nagpur-local',
+        name: 'LifeLink Demo Ambulance Fleet (Nagpur)',
+        tradeLicense: 'DEMO-MH31-LOCAL-01',
+        contactPhone: '+919900000102',
+        email: 'demo.fleet@lifelink.test',
+        city: 'Nagpur',
+        state: 'Maharashtra',
+        address: 'Sitabuldi, Nagpur (Demo)',
+        verificationState: VerificationState.VERIFIED,
+        adminUserId: demoFleetAdmin.id,
+        isDemo: true,
+      },
+    });
+
+    const demoDriver = await prisma.user.upsert({
+      where: { email: 'demo.driver@lifelink.test' },
+      update: {
+        name: 'Demo Driver (Nagpur Unit)',
+        role: Role.DRIVER,
+        operatorId: demoOperator.id,
+        isActive: true,
+        isSuspended: false,
+        isEmailVerified: true,
+        isPhoneVerified: true,
+      },
+      create: {
+        id: 'user-demo-driver-local',
+        name: 'Demo Driver (Nagpur Unit)',
+        email: 'demo.driver@lifelink.test',
+        passwordHash: commonPasswordHash,
+        role: Role.DRIVER,
+        phone: '+919900000102',
+        operatorId: demoOperator.id,
+        isEmailVerified: true,
+        isPhoneVerified: true,
+        isActive: true,
+        isSuspended: false,
+      },
+    });
+
+    const demoDriverProfile = await prisma.driverProfile.upsert({
+      where: { userId: demoDriver.id },
+      update: {
+        operatorId: demoOperator.id,
+        licenseNumber: 'DEMO-MH31-2026',
+        licenseExpiry: new Date('2028-12-31T00:00:00.000Z'),
+        verificationState: VerificationState.VERIFIED,
+        membershipStatus: 'APPROVED',
+        isDispatchEligible: true,
+        isDemo: true,
+      },
+      create: {
+        id: 'dp-demo-driver-local',
+        userId: demoDriver.id,
+        operatorId: demoOperator.id,
+        licenseNumber: 'DEMO-MH31-2026',
+        licenseExpiry: new Date('2028-12-31T00:00:00.000Z'),
+        verificationState: VerificationState.VERIFIED,
+        membershipStatus: 'APPROVED',
+        isDispatchEligible: true,
+        isDemo: true,
+      },
+    });
+
+    const demoAmb = await prisma.ambulance.upsert({
+      where: { id: 'amb-demo-nagpur-108' },
+      update: {
+        vehicleNumber: 'DEMO-MH31-108',
+        ambulanceType: AmbulanceType.ADVANCED_LIFE_SUPPORT,
+        operatorId: demoOperator.id,
+        driverId: demoDriver.id,
+        isAvailable: true,
+        currentLat: 21.1458,
+        currentLng: 79.0882,
+        lastUpdated: new Date(),
+        verificationState: VerificationState.VERIFIED,
+        verificationStatus: 'APPROVED',
+        maintenanceStatus: 'OPERATIONAL',
+        isDemo: true,
+      },
+      create: {
+        id: 'amb-demo-nagpur-108',
+        vehicleNumber: 'DEMO-MH31-108',
+        ambulanceType: AmbulanceType.ADVANCED_LIFE_SUPPORT,
+        operatorId: demoOperator.id,
+        driverId: demoDriver.id,
+        isAvailable: true,
+        currentLat: 21.1458,
+        currentLng: 79.0882,
+        lastUpdated: new Date(),
+        verificationState: VerificationState.VERIFIED,
+        verificationStatus: 'APPROVED',
+        maintenanceStatus: 'OPERATIONAL',
+        isDemo: true,
+      },
+    });
+
+    await prisma.driverVehicleAssignment.upsert({
+      where: { id: 'dva-demo-nagpur-108' },
+      update: { driverId: demoDriverProfile.id, ambulanceId: demoAmb.id, isCurrent: true },
+      create: {
+        id: 'dva-demo-nagpur-108',
+        driverId: demoDriverProfile.id,
+        ambulanceId: demoAmb.id,
+        isCurrent: true,
+      },
+    });
   }
 
   console.log('[LifeLink Seed] Database seeding completed successfully.');

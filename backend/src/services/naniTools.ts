@@ -12,6 +12,7 @@ import prisma from '../db';
 import { checkServiceArea, discoverAndRankCandidates, dispatchOfferToCandidate } from './dispatchEngine';
 import { AppointmentStatus, RequestStatus, AmbulanceType } from '@prisma/client';
 import { knowledgeRetrieval } from './naniKnowledgeRetrieval';
+import { searchMergedHospitalDirectory } from './hospitalSearchService';
 
 export interface ToolDefinition {
   type: 'function';
@@ -31,14 +32,19 @@ export const NANI_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'search_hospitals',
-      description: 'Search verified public & private hospitals in Nagpur district by locality, tehsil, or name.',
+      description: 'Search healthcare facilities across Nagpur District (urban and all 14 talukas) including hospitals, PHCs, CHCs, clinics, labs, and blood banks.',
       parameters: {
         type: 'object',
         properties: {
-          search: { type: 'string', description: 'Name of hospital or keyword (e.g. GMCH, AIIMS, Kingsway)' },
-          locality: { type: 'string', description: 'Locality within Nagpur (e.g. Dhantoli, Ramdaspeth, Medical Square)' },
-          tehsil: { type: 'string', description: 'Tehsil in Nagpur District (e.g. Nagpur Urban, Katol, Saoner, Kamptee)' },
-          emergencyOnly: { type: 'boolean', description: 'Filter only facilities with 24x7 Emergency/Casualty desks' },
+          search: { type: 'string', description: 'Name of facility or keyword (e.g. GMCH, AIIMS, PHC Raipur, Ramtek)' },
+          locality: { type: 'string', description: 'Locality or village within Nagpur District (e.g. Dhantoli, Hingna, Butibori)' },
+          tehsil: { type: 'string', description: 'Taluka/Tehsil in Nagpur District (e.g. Nagpur Urban, Katol, Saoner, Ramtek, Umred, Hingna)' },
+          facilityType: { type: 'string', description: 'Facility type (e.g. GOVERNMENT_HOSPITAL, PRIMARY_HEALTH_CENTRE, COMMUNITY_HEALTH_CENTRE, CLINIC, DIAGNOSTIC_LAB, BLOOD_BANK)' },
+          ownership: { type: 'string', description: 'Ownership (e.g. GOVERNMENT_STATE, GOVERNMENT_CENTRAL, PRIVATE, CHARITABLE_TRUST)' },
+          specialty: { type: 'string', description: 'Specialty or service offered (e.g. Cardiology, Gynecology, Trauma)' },
+          emergencyOnly: { type: 'boolean', description: 'Filter only facilities claiming 24x7 Emergency/Casualty services' },
+          lat: { type: 'number', description: 'Patient current GPS latitude for distance sorting' },
+          lng: { type: 'number', description: 'Patient current GPS longitude for distance sorting' },
         },
       },
     },
@@ -148,6 +154,53 @@ export const NANI_TOOLS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'search_doctors',
+      description: 'Search doctors, specialists, and primary health centre medical officers across Nagpur District.',
+      parameters: {
+        type: 'object',
+        properties: {
+          search: { type: 'string', description: 'Doctor name or hospital name' },
+          specialization: { type: 'string', description: 'Specialty (e.g. Cardiology, Neurosurgery, Public Health, Pediatrics)' },
+          tehsil: { type: 'string', description: 'Nagpur District taluka (e.g. Hingna, Katol, Nagpur Urban)' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_ambulance_providers',
+      description: 'Search ambulance providers across Nagpur District by taluka, locality, or operator type.',
+      parameters: {
+        type: 'object',
+        properties: {
+          search: { type: 'string', description: 'Service name or area' },
+          tehsil: { type: 'string', description: 'Nagpur District taluka (e.g. Umred, Ramtek, Nagpur Urban)' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_app_guidance',
+      description: 'Get instructions, feature explanations, or navigation deep-links for navigating LifeLink (e.g. SOS, Hospital Directory, Doctor Booking, Health Records, Emergency Contacts, Ambulance Tracking).',
+      parameters: {
+        type: 'object',
+        properties: {
+          feature: {
+            type: 'string',
+            enum: ['EMERGENCY_SOS', 'HOSPITAL_DIRECTORY', 'DOCTOR_BOOKING', 'HEALTH_RECORDS', 'AMBULANCE_TRACKING', 'EMERGENCY_CONTACTS', 'GENERAL_OVERVIEW'],
+            description: 'The LifeLink feature or section the user needs help with',
+          },
+        },
+        required: ['feature'],
+      },
+    },
+  },
 ];
 
 export interface ToolExecutionResult {
@@ -179,43 +232,129 @@ export async function executeNaniTool(
   try {
     switch (toolName) {
       case 'search_hospitals': {
-        const { search, locality, tehsil, emergencyOnly } = args;
+        const { search, locality, tehsil, lat, lng, facilityType, ownership, specialty, emergencyOnly } = args;
+        const userLat = typeof lat === 'number' && !isNaN(lat) ? lat : undefined;
+        const userLng = typeof lng === 'number' && !isNaN(lng) ? lng : undefined;
+
+        // When narrow directory filters (facilityType/ownership/specialty/emergencyOnly) are used,
+        // query DirectoryFacility directly; otherwise merge Partner Hospitals + Directory via shared search service.
+        if (!facilityType && !ownership && !specialty && !emergencyOnly) {
+          const merged = await searchMergedHospitalDirectory({
+            search: [search, locality].filter(Boolean).join(' ') || undefined,
+            tehsil: tehsil ? String(tehsil) : undefined,
+            lat: userLat,
+            lng: userLng,
+            limit: 12,
+            includeDirectory: true,
+            requireCoordinates: false,
+          });
+          return {
+            tool: toolName,
+            success: true,
+            data: {
+              count: merged.total,
+              facilities: merged.hospitals.map((f: any) => ({
+                id: f.id,
+                name: f.name,
+                facilityType: f.facilityType,
+                ownership: f.ownership,
+                address: f.address,
+                locality: f.locality,
+                tehsil: f.tehsil,
+                contactNumber: f.contactNumber,
+                emergencyPhone: f.emergencyPhone,
+                ambulancePhone: f.ambulancePhone || null,
+                distanceKm: typeof f.distanceKm === 'number' ? f.distanceKm : undefined,
+                linkStatus: f.linkStatus,
+                verificationStatus: f.verificationStatus,
+                dataConfidence: f.dataConfidence,
+                dataProvenance: f.dataProvenance,
+                sourceUrl: f.sourceUrl,
+                isLifeLinkPartner: Boolean(f.isLifeLinkPartner),
+              })),
+            },
+          };
+        }
+
         const where: any = { isDuplicate: false };
 
-        if (search) {
-          where.OR = [
-            { name: { contains: String(search), mode: 'insensitive' } },
-            { address: { contains: String(search), mode: 'insensitive' } },
-          ];
-        }
-        if (locality) {
-          where.locality = { contains: String(locality), mode: 'insensitive' };
-        }
         if (tehsil) {
-          where.tehsil = { contains: String(tehsil), mode: 'insensitive' };
+          where.tehsil = String(tehsil);
+        }
+        if (facilityType) {
+          where.facilityType = String(facilityType);
+        }
+        if (ownership) {
+          where.ownership = String(ownership);
         }
         if (emergencyOnly) {
-          where.hasEmergencyServices = true;
+          where.emergencyServicesClaimed = true;
         }
 
         const facilities = await prisma.directoryFacility.findMany({
           where,
-          take: 5,
+          take: 60,
           orderBy: { name: 'asc' },
           select: {
             id: true,
             name: true,
+            alternateNames: true,
             facilityType: true,
+            ownership: true,
+            address: true,
             locality: true,
             tehsil: true,
+            city: true,
+            district: true,
+            specialties: true,
+            contactNumber: true,
             emergencyPhone: true,
             ambulancePhone: true,
             linkStatus: true,
+            verificationStatus: true,
             dataConfidence: true,
+            dataProvenance: true,
+            sourceUrl: true,
           },
         });
 
-        const mappedFacilities = facilities.map((f: any) => ({
+        const searchNeedle = [search, locality].filter(Boolean).join(' ').trim().toLowerCase();
+        const locNeedle = locality ? String(locality).trim().toLowerCase() : '';
+        const specNeedle = specialty ? String(specialty).trim().toLowerCase() : '';
+
+        const filteredFacilities = facilities.filter((f: any) => {
+          if (locNeedle) {
+            const locText = `${f.locality || ''} ${f.address || ''} ${f.tehsil || ''}`.toLowerCase();
+            if (!locText.includes(locNeedle)) return false;
+          }
+          if (specNeedle) {
+            const specs = Array.isArray(f.specialties)
+              ? f.specialties.map((s: any) => String(s).toLowerCase())
+              : [];
+            const nameMatch = String(f.name || '').toLowerCase().includes(specNeedle);
+            if (!nameMatch && !specs.some((s: string) => s.includes(specNeedle))) return false;
+          }
+          if (searchNeedle) {
+            const searchable = [
+              f.name,
+              f.address,
+              f.locality,
+              f.tehsil,
+              f.facilityType,
+              f.ownership,
+              ...(Array.isArray(f.alternateNames) ? f.alternateNames : []),
+              ...(Array.isArray(f.specialties) ? f.specialties : []),
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase();
+            const tokens = searchNeedle.split(/\s+/).filter(Boolean);
+            if (!tokens.every((tok) => searchable.includes(tok))) return false;
+          }
+          return true;
+        });
+
+        const mappedFacilities = filteredFacilities.slice(0, 12).map((f: any) => ({
           ...f,
           isLifeLinkPartner: f.linkStatus === 'LINKED_PARTNER',
         }));
@@ -400,8 +539,8 @@ export async function executeNaniTool(
           name: d.name,
           specialization: d.specialization,
           hospital: d.hospital?.name,
-          slots: d.slots
-            .filter((s) => s.bookedCount < s.maxPatients)
+          slots: (d.slots || [])
+            .filter((s: any) => s.bookedCount < s.maxPatients)
             .map((s) => ({
               slotId: s.id,
               date: s.date,
@@ -479,36 +618,86 @@ export async function executeNaniTool(
 
       case 'get_confirmed_dispatch_status': {
         const { requestId } = args;
-        if (!requestId) {
+        let request: any = null;
+
+        if (requestId) {
+          request = await prisma.emergencyRequest.findUnique({
+            where: { id: String(requestId) },
+            include: {
+              ambulance: true,
+              driver: true,
+            },
+          });
+
+          if (!request) {
+            return {
+              tool: toolName,
+              success: false,
+              error: `No dispatch record found for ID "${requestId}". A verbal model statement is not evidence of an actual dispatch.`,
+            };
+          }
+
+          // Horizontal patient isolation check
+          if (authUser && authUser.role === 'PATIENT' && request.patientId !== authUser.id) {
+            return {
+              tool: toolName,
+              success: false,
+              error: "Forbidden: You cannot inspect another patient's dispatch record.",
+            };
+          }
+        } else if (authUser?.id) {
+          // Look up authenticated patient's active emergency request
+          request = await prisma.emergencyRequest.findFirst({
+            where: {
+              patientId: authUser.id,
+              status: { in: [RequestStatus.OFFERED, RequestStatus.ACCEPTED, RequestStatus.ARRIVING, RequestStatus.AMBULANCE_ARRIVING, RequestStatus.IN_TRANSIT] },
+            },
+            orderBy: { createdAt: 'desc' },
+            include: {
+              ambulance: true,
+              driver: true,
+            },
+          });
+
+          if (!request) {
+            const recent = await prisma.emergencyRequest.findFirst({
+              where: { patientId: authUser.id },
+              orderBy: { createdAt: 'desc' },
+              include: {
+                ambulance: true,
+                driver: true,
+              },
+            });
+
+            if (recent && recent.status === RequestStatus.COMPLETED) {
+              return {
+                tool: toolName,
+                success: true,
+                data: {
+                  hasActiveDispatch: false,
+                  requestId: recent.id,
+                  status: 'COMPLETED',
+                  message: 'Your previous emergency ambulance trip has completed safely at the hospital.',
+                  isConfirmed: true,
+                },
+              };
+            }
+
+            return {
+              tool: toolName,
+              success: true,
+              data: {
+                hasActiveDispatch: false,
+                message: 'You do not have any active ambulance dispatch in LifeLink right now. If you need emergency medical transport, please tap the red SOS button or dial 108 / 112 immediately.',
+                isConfirmed: false,
+              },
+            };
+          }
+        } else {
           return {
             tool: toolName,
             success: false,
-            error: 'requestId is required to check dispatch status.',
-          };
-        }
-
-        const request = await prisma.emergencyRequest.findUnique({
-          where: { id: String(requestId) },
-          include: {
-            ambulance: true,
-            driver: true,
-          },
-        });
-
-        if (!request) {
-          return {
-            tool: toolName,
-            success: false,
-            error: `No dispatch record found for ID "${requestId}". A verbal model statement is not evidence of an actual dispatch.`,
-          };
-        }
-
-        // Horizontal patient isolation check
-        if (authUser && authUser.role === 'PATIENT' && request.patientId !== authUser.id) {
-          return {
-            tool: toolName,
-            success: false,
-            error: "Forbidden: You cannot inspect another patient's dispatch record.",
+            error: 'requestId is required to check dispatch status, or sign in as a patient to check your active request.',
           };
         }
 
@@ -519,6 +708,7 @@ export async function executeNaniTool(
           tool: toolName,
           success: true,
           data: {
+            hasActiveDispatch: true,
             requestId: request.id,
             status: request.status,
             category: request.category,
@@ -527,6 +717,61 @@ export async function executeNaniTool(
             etaMinutes: request.etaMinutes || 5,
             isConfirmed: true,
           },
+        };
+      }
+
+      case 'get_app_guidance': {
+        const feature = String(args.feature || 'GENERAL_OVERVIEW').toUpperCase();
+        const guidanceMap: Record<string, { title: string; instructions: string; actionLink: { label: string; url: string }; suggestions: string[] }> = {
+          EMERGENCY_SOS: {
+            title: 'Emergency SOS One-Tap Dispatch',
+            instructions: 'To trigger an emergency ambulance, tap the red SOS button at the bottom of the screen or on your Patient Dashboard. LifeLink captures your GPS coordinates, alerts the nearest verified ambulance, and provides live status updates. You can also dial 108 (Ambulance) or 112 (National Emergency).',
+            actionLink: { label: 'Open Emergency SOS', url: '/patient?sos=open' },
+            suggestions: ['Launch SOS now', 'Emergency numbers', 'Nearest hospitals'],
+          },
+          HOSPITAL_DIRECTORY: {
+            title: 'Nagpur District Healthcare Directory',
+            instructions: 'Explore hospitals, PHCs, CHCs, clinics, and labs across all 14 talukas of Nagpur district. Filter by government vs private ownership, 24x7 emergency service, or specific taluka.',
+            actionLink: { label: 'Browse Healthcare Directory', url: '/directory' },
+            suggestions: ['Hospitals in Katol', 'PHCs in Ramtek', 'Check ICU beds'],
+          },
+          DOCTOR_BOOKING: {
+            title: 'Find Doctors & Book OPD Consultations',
+            instructions: 'Search specialists across Nagpur District by name or specialty (Cardiology, Pediatrics, Medicine). For partner facilities, select an available date and time slot to receive a verified OPD queue token.',
+            actionLink: { label: 'Search Doctors', url: '/patient/doctors' },
+            suggestions: ['Find Cardiologists', 'Book OPD Slot', 'Pediatricians in Nagpur'],
+          },
+          HEALTH_RECORDS: {
+            title: 'Emergency Health Profile & Medical ID',
+            instructions: 'Manage your voluntary emergency medical profile (blood group, allergies, chronic conditions, emergency contacts) protected under DPDP Act 2023. During an active trip, assigned emergency responders can access your medical notes.',
+            actionLink: { label: 'Open Health Records', url: '/patient/records' },
+            suggestions: ['Update Blood Group', 'Add Emergency Contact', 'View Medical ID'],
+          },
+          AMBULANCE_TRACKING: {
+            title: 'Live Ambulance Tracking',
+            instructions: 'Track your assigned ambulance in real-time as it moves from Assigned → En Route → Arrived → In Transit. You can view the driver name, contact phone, vehicle plate, and live ETA.',
+            actionLink: { label: 'Track Active Ambulance', url: '/patient/tracking' },
+            suggestions: ['Where is my ambulance?', 'Call driver', 'Call 108'],
+          },
+          EMERGENCY_CONTACTS: {
+            title: 'Emergency Helplines',
+            instructions: 'Direct emergency numbers:\n• National Emergency: 112\n• Free Medical Ambulance: 108\n• Maternal & Child Health: 102\n• Women Helpline: 1091\n• Police: 100 | Fire: 101',
+            actionLink: { label: 'Emergency Helplines', url: '/patient/contacts' },
+            suggestions: ['Call 112', 'Call 108', 'Hospital emergency desks'],
+          },
+          GENERAL_OVERVIEW: {
+            title: 'LifeLink Overview',
+            instructions: 'LifeLink is Nagpur District’s integrated emergency response and healthcare operations platform connecting patients, ambulance operators, and hospitals across all 14 talukas.',
+            actionLink: { label: 'Go to Patient Dashboard', url: '/patient' },
+            suggestions: ['Emergency SOS', 'Find Hospitals', 'Book Doctor'],
+          },
+        };
+
+        const result = guidanceMap[feature] || guidanceMap.GENERAL_OVERVIEW;
+        return {
+          tool: toolName,
+          success: true,
+          data: result,
         };
       }
 
@@ -543,6 +788,86 @@ export async function executeNaniTool(
         };
       }
 
+      case 'search_doctors': {
+        const { search, specialization, tehsil } = args;
+        const where: any = { isActive: true };
+        if (specialization) where.specialization = String(specialization);
+        if (tehsil) where.tehsil = String(tehsil);
+        if (search) {
+          where.OR = [
+            { name: { contains: String(search), mode: 'insensitive' } },
+            { specialization: { contains: String(search), mode: 'insensitive' } },
+            { professionalAddress: { contains: String(search), mode: 'insensitive' } },
+          ];
+        }
+        const docs = await prisma.doctor.findMany({
+          where,
+          include: { hospital: true },
+          take: 12,
+          orderBy: { name: 'asc' },
+        });
+        return {
+          tool: toolName,
+          success: true,
+          data: {
+            count: docs.length,
+            doctors: docs.map((d: any) => ({
+              id: d.id,
+              name: d.name,
+              specialization: d.specialization,
+              specialty: d.specialization,
+              designation: d.designation,
+              qualifications: d.qualifications,
+              facilityName: d.hospital?.name || d.professionalAddress || 'Independent Practice',
+              tehsil: d.hospital?.tehsil || 'Nagpur District',
+              contactPhone: d.publiclyListedContact || d.contactPhone || d.hospital?.contactNumber || 'Not listed',
+              bookingEnabled: Boolean(d.bookingEnabled),
+              verificationStatus: d.verificationStatus,
+            })),
+          },
+        };
+      }
+
+      case 'search_ambulance_providers': {
+        const { search, tehsil } = args;
+        const where: any = { isDuplicate: false };
+        if (tehsil) where.tehsil = String(tehsil);
+        const ambs = await prisma.directoryAmbulanceService.findMany({
+          where,
+          take: 40,
+          orderBy: { serviceName: 'asc' },
+        });
+        const needle = search ? String(search).trim().toLowerCase() : '';
+        const filteredAmbs = needle
+          ? ambs.filter((a: any) =>
+              [a.serviceName, a.operatingArea, a.locality, a.tehsil, a.operatorType]
+                .filter(Boolean)
+                .join(' ')
+                .toLowerCase()
+                .includes(needle)
+            )
+          : ambs;
+        const topAmbs = filteredAmbs.slice(0, 10);
+        return {
+          tool: toolName,
+          success: true,
+          data: {
+            count: topAmbs.length,
+            providers: topAmbs.map((a: any) => ({
+              id: a.id,
+              serviceName: a.serviceName,
+              operatorType: a.operatorType,
+              contactNumber: a.contactNumber,
+              operatingArea: a.operatingArea,
+              tehsil: a.tehsil,
+              vehicleType: a.vehicleType,
+              isIcuVentilatorCapable: Boolean(a.isIcuVentilatorCapable),
+            })),
+            notice: 'Publicly listed helpline/provider contacts only; not live driver GPS.',
+          },
+        };
+      }
+
       default:
         return {
           tool: toolName,
@@ -551,10 +876,17 @@ export async function executeNaniTool(
         };
     }
   } catch (error: any) {
+    const rawMsg = String(error?.message || '');
+    const isDbOffline =
+      rawMsg.includes("Can't reach database server") ||
+      rawMsg.includes('ECONNREFUSED') ||
+      rawMsg.includes('Database offline');
     return {
       tool: toolName,
       success: false,
-      error: error.message || 'Tool execution encountered an unexpected error',
+      error: isDbOffline
+        ? 'Live healthcare directory database is currently unavailable.'
+        : 'Tool execution encountered an unexpected error.',
     };
   }
 }

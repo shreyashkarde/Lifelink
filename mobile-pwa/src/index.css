@@ -1,0 +1,916 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    /* LifeLink Swiss Editorial & Luxury Minimal Foundation */
+    --ll-bg-main: #F7F8FA;
+    --ll-surface-primary: #FFFFFF;
+    --ll-surface-secondary: #F0F3F6;
+    --ll-surface-subtle: #EAF0F5;
+    --ll-text-primary: #17212B;
+    --ll-text-secondary: #65717D;
+    --ll-text-muted: #8994A0;
+    --ll-border: #E2E7EC;
+    --ll-accent-primary: #315FE8;
+    --ll-accent-secondary: #087F68;
+    --ll-soft-emerald: #E6F5EF;
+    --ll-accent-champagne: #B89B68;
+    --ll-emergency: #D92D3A;
+
+    --background: 220 20% 97.5%;
+    --foreground: 216 30% 13%;
+    --card: 0 0% 100%;
+    --card-foreground: 216 30% 13%;
+    --primary: 226 80% 55%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 220 14% 95%;
+    --secondary-foreground: 216 30% 13%;
+    --muted: 220 14% 95%;
+    --muted-foreground: 215 15% 45%;
+    --accent: 220 14% 95%;
+    --accent-foreground: 216 30% 13%;
+    --destructive: 0 84% 60%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 210 18% 90%;
+    --input: 210 18% 90%;
+    --ring: 226 80% 55%;
+    --radius: 1rem;
+  }
+
+  .dark {
+    /* LifeLink Luxury Dark Mode Tokens */
+    --ll-bg-main: #0B0F14;
+    --ll-surface-primary: #121922;
+    --ll-surface-elevated: #18222E;
+    --ll-surface-secondary: #202C39;
+    --ll-text-primary: #F3F6FA;
+    --ll-text-secondary: #B0BBC8;
+    --ll-text-muted: #8593A3;
+    --ll-border: #293646;
+    --ll-accent-primary: #83A7FF;
+    --ll-accent-secondary: #57C9A5;
+    --ll-soft-emerald: #15382F;
+    --ll-accent-champagne: #D0B783;
+    --ll-emergency: #FF5A65;
+
+    --background: 214 29% 6%;
+    --foreground: 214 25% 96%;
+    --card: 214 31% 10%;
+    --card-foreground: 214 25% 96%;
+    --primary: 226 80% 65%;
+    --primary-foreground: 214 29% 6%;
+    --secondary: 214 25% 15%;
+    --secondary-foreground: 214 25% 96%;
+    --muted: 214 25% 15%;
+    --muted-foreground: 214 15% 65%;
+    --accent: 214 25% 15%;
+    --accent-foreground: 214 25% 96%;
+    --destructive: 0 75% 55%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 214 26% 22%;
+    --input: 214 26% 22%;
+    --ring: 226 80% 65%;
+  }
+}
+
+/* Glassmorphism Classes */
+.glass-panel {
+  background: rgba(255, 255, 255, 0.7);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.dark .glass-panel {
+  background: rgba(15, 23, 42, 0.65);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.glass-card {
+  background: rgba(255, 255, 255, 0.85);
+  backdrop-filter: blur(16px);
+  border-radius: 1.25rem;
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.06);
+}
+
+.dark .glass-card {
+  background: rgba(30, 41, 59, 0.7);
+  backdrop-filter: blur(16px);
+  border-radius: 1.25rem;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.3);
+}
+
+/* SOS Ring Pulse Animation */
+@keyframes pulse-ring {
+  0% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7);
+  }
+  70% {
+    transform: scale(1);
+    box-shadow: 0 0 0 25px rgba(239, 68, 68, 0);
+  }
+  100% {
+    transform: scale(0.95);
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0);
+  }
+}
+
+.sos-pulse {
+  animation: pulse-ring 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* Leaflet Map Height & Style Overrides */
+.leaflet-container {
+  width: 100%;
+  height: 100%;
+  border-radius: 1rem;
+  z-index: 1;
+  font-family: inherit;
+}
+
+/* Ensure Tailwind base reset does not break map tiles */
+.leaflet-container img.leaflet-tile {
+  max-width: none !important;
+  max-height: none !important;
+  display: block;
+}
+
+.leaflet-popup-content-wrapper {
+  background: #ffffff !important;
+  color: #17212b !important;
+  border-radius: 1rem !important;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.12), 0 8px 10px -6px rgba(0, 0, 0, 0.08) !important;
+  border: 1px solid #e2e7ec !important;
+}
+
+.dark .leaflet-popup-content-wrapper {
+  background: #18222e !important;
+  color: #f3f6fa !important;
+  border: 1px solid #293646 !important;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5) !important;
+}
+
+.leaflet-popup-tip {
+  background: #ffffff !important;
+}
+
+.dark .leaflet-popup-tip {
+  background: #18222e !important;
+}
+
+/* Custom Clean Leaflet Tooltip */
+.ll-map-tooltip.leaflet-tooltip {
+  background: rgba(15, 23, 42, 0.92) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  border-radius: 8px !important;
+  padding: 4px 8px !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25) !important;
+  white-space: nowrap !important;
+}
+
+.ll-map-tooltip.leaflet-tooltip-top:before {
+  border-top-color: rgba(15, 23, 42, 0.92) !important;
+}
+
+.custom-hospital-pin {
+  transition: transform 0.15s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.custom-hospital-pin:hover {
+  transform: scale(1.15) translateY(-2px);
+  z-index: 999 !important;
+}
+
+/* Modern Leaflet Zoom Controls */
+.leaflet-bar {
+  border: 1px solid rgba(226, 231, 236, 0.9) !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08) !important;
+  border-radius: 12px !important;
+  overflow: hidden !important;
+}
+
+.dark .leaflet-bar {
+  border: 1px solid rgba(51, 65, 85, 0.9) !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35) !important;
+}
+
+.leaflet-bar a {
+  background-color: rgba(255, 255, 255, 0.95) !important;
+  color: #1e293b !important;
+  border-bottom: 1px solid #f1f5f9 !important;
+  transition: background-color 0.15s ease !important;
+}
+
+.dark .leaflet-bar a {
+  background-color: rgba(15, 23, 42, 0.95) !important;
+  color: #e2e8f0 !important;
+  border-bottom: 1px solid #1e293b !important;
+}
+
+.leaflet-bar a:hover {
+  background-color: #f8fafc !important;
+  color: #0d9488 !important;
+}
+
+.dark .leaflet-bar a:hover {
+  background-color: #1e293b !important;
+  color: #2dd4bf !important;
+}
+
+body {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  background-color: var(--ll-bg-main, #F7F8FA);
+  color: var(--ll-text-primary, #17212B);
+  transition: background-color 0.25s cubic-bezier(0.16, 1, 0.3, 1), color 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dark body {
+  background-color: var(--ll-bg-main, #0B0F14);
+  color: var(--ll-text-primary, #F3F6FA);
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(156, 163, 175, 0.5);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(156, 163, 175, 0.8);
+}
+
+/* =============================================================
+   ACCESSIBILITY & DESIGN TOKENS (WCAG 2.2 AA)
+   ============================================================= */
+
+/* 1. Visible Accessible Focus Rings */
+*:focus-visible {
+  outline: 2px solid #2563eb !important;
+  outline-offset: 2px !important;
+}
+
+.dark *:focus-visible {
+  outline: 2px solid #60a5fa !important;
+  outline-offset: 2px !important;
+}
+
+/* 2. Mobile Touch Target Sizing (minimum 44x44px for field dispatch / mobile) */
+.touch-target-min {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+/* 3. Accessible Healthcare Operations Alert Banners */
+.alert-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 0.875rem 1rem;
+  border-radius: 0.875rem;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  transition: all 0.2s ease-in-out;
+}
+
+.alert-danger {
+  background-color: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #991b1b;
+}
+.dark .alert-danger {
+  background-color: rgba(239, 68, 68, 0.15);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+}
+
+.alert-warning {
+  background-color: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #92400e;
+}
+.dark .alert-warning {
+  background-color: rgba(245, 158, 11, 0.15);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #fcd34d;
+}
+
+.alert-success {
+  background-color: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #065f46;
+}
+.dark .alert-success {
+  background-color: rgba(16, 185, 129, 0.15);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: #6ee7b7;
+}
+
+.alert-info {
+  background-color: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  color: #1e40af;
+}
+.dark .alert-info {
+  background-color: rgba(59, 130, 246, 0.15);
+  border-color: rgba(59, 130, 246, 0.4);
+  color: #93c5fd;
+}
+
+/* 4. Multi-modal Status Badges (Never rely on color alone) */
+.badge-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.625rem;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1rem;
+}
+
+/* 5. Skeleton Loaders for Fluid Async Loading */
+@keyframes skeleton-shimmer {
+  0% {
+    opacity: 0.6;
+  }
+  50% {
+    opacity: 0.25;
+  }
+  100% {
+    opacity: 0.6;
+  }
+}
+
+.skeleton-pulse {
+  animation: skeleton-shimmer 1.8s ease-in-out infinite;
+  background-color: rgba(148, 163, 184, 0.25);
+  border-radius: 0.5rem;
+}
+.dark .skeleton-pulse {
+  background-color: rgba(100, 116, 139, 0.25);
+}
+
+/* 6. Accessible Table and Dialog Utilities */
+.table-container-responsive {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 1rem;
+}
+
+/* Theme Toggle styles from Uiverse.io by andrew-demchenk0 */
+.switch {
+  font-size: 17px;
+  position: relative;
+  display: inline-block;
+  width: 64px;
+  height: 34px;
+}
+.switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.slider {
+  position: absolute;
+  cursor: pointer;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: #73C0FC;
+  transition: .4s;
+  border-radius: 30px;
+}
+.slider:before {
+  position: absolute;
+  content: "";
+  height: 30px;
+  width: 30px;
+  border-radius: 20px;
+  left: 2px;
+  bottom: 2px;
+  z-index: 2;
+  background-color: #e8e8e8;
+  transition: .4s;
+}
+.sun svg {
+  position: absolute;
+  top: 6px;
+  left: 36px;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  animation: rotate 15s linear infinite;
+}
+.moon svg {
+  fill: #73C0FC;
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  z-index: 1;
+  width: 24px;
+  height: 24px;
+  animation: tilt 5s linear infinite;
+}
+@keyframes rotate {
+  0% {
+    transform: rotate(0);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+@keyframes tilt {
+  0% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(-10deg);
+  }
+  75% {
+    transform: rotate(10deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+.input:checked + .slider {
+  background-color: #183153;
+}
+.input:focus + .slider {
+  box-shadow: 0 0 1px #183153;
+}
+.input:checked + .slider:before {
+  transform: translateX(30px);
+}
+
+/* From Uiverse.io by milley69 */ 
+.loading svg polyline {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.loading svg polyline#back {
+  fill: none;
+  stroke: #ff4d5033;
+}
+
+.loading svg polyline#front {
+  fill: none;
+  stroke: #ff4d4f;
+  stroke-dasharray: 48, 144;
+  stroke-dashoffset: 192;
+  animation: dash_682 1.4s linear infinite;
+}
+
+@keyframes dash_682 {
+  72.5% {
+    opacity: 0;
+  }
+
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* Aura Theme configuration and animations */
+@theme {
+  --color-brand: #3D81E3;
+}
+
+@keyframes shiny {
+  0% {
+    background-position: -200% center;
+  }
+  100% {
+    background-position: 200% center;
+  }
+}
+.animate-shiny {
+  animation: shiny 6s linear infinite;
+}
+
+/* Liquid-glass Card Styling */
+.liquid-glass {
+  background: rgba(255, 255, 255, 0.01);
+  background-blend-mode: luminosity;
+  backdrop-filter: blur(4px);
+  border: none;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.1);
+  position: relative;
+  overflow: hidden;
+}
+.liquid-glass::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.4px;
+  background: linear-gradient(180deg,
+    rgba(255, 255, 255, 0.45) 0%, rgba(255, 255, 255, 0.15) 20%,
+    rgba(255, 255, 255, 0) 40%, rgba(255, 255, 255, 0) 60%,
+    rgba(255, 255, 255, 0.15) 80%, rgba(255, 255, 255, 0.45) 100%);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+/* Custom Pricing Styles */
+.c3-pricing-section {
+  position: relative;
+  padding: 40px 20px 80px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow-x: hidden;
+}
+.c3-watermark-container {
+  position: relative;
+  width: 100%;
+  max-width: 1100px;
+  text-align: center;
+  margin-top: 40px;
+  z-index: 2;
+}
+.c3-watermark-main {
+  font-size: 9rem;
+  font-weight: 800;
+  line-height: 0.9;
+  letter-spacing: -0.05em;
+  filter: url(#c3-noise);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.c3-watermark-line-1 {
+  color: #fff;
+}
+.c3-watermark-line-2 {
+  background: linear-gradient(to right, #091020 0%, #0B2551 25%, #A4F4FD 65%, #00d2ff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+.c3-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 24px;
+  width: 100%;
+  max-width: 1100px;
+  margin-top: 60px;
+  transform: translateX(20px);
+  position: relative;
+  z-index: 3;
+}
+.c3-card {
+  background: linear-gradient(135deg, rgba(0,0,0,0.7), rgba(0,0,0,0.4));
+  backdrop-filter: blur(14px) brightness(0.91);
+  border: 1px solid rgba(255,255,255,0.1);
+  border-radius: 44px;
+  padding: 50px 24px;
+  min-height: 580px;
+  display: flex;
+  flex-direction: column;
+  transition: all 0.6s cubic-bezier(.22,1,.36,1);
+  overflow: hidden;
+  position: relative;
+}
+.c3-card::before {
+  content:'';
+  position:absolute;
+  inset:0;
+  border-radius:inherit;
+  background: linear-gradient(135deg, rgba(255,255,255,0.1) 0%, rgba(255,255,255,0) 50%);
+  pointer-events:none;
+}
+.c3-card:hover {
+  background: rgba(15,15,15,0.6);
+  border-color: rgba(34,211,238,0.7);
+  transform: translateY(-12px) scale(1.01);
+}
+.c3-card-pro {
+  background: linear-gradient(135deg, rgba(0,0,0,0.85), rgba(0,0,0,0.55));
+}
+.c3-tier-small {
+  font-size: 1.1rem;
+  font-weight: 400;
+  color: rgba(255,255,255,0.6);
+}
+.c3-tier-large {
+  font-size: 2.8rem;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: #fff;
+  margin-top: 8px;
+}
+.c3-desc {
+  font-size: 0.88rem;
+  color: rgba(255,255,255,0.45);
+  min-height: 3.2em;
+  margin-top: 16px;
+  margin-bottom: 40px;
+  line-height: 1.5;
+}
+.c3-list li {
+  display:flex;
+  align-items:flex-start;
+  gap: 14px;
+  font-size: 0.92rem;
+  color: rgba(255,255,255,0.8);
+  margin-bottom: 18px;
+  line-height: 1.4;
+}
+.c3-check {
+  width:28px;
+  height:28px;
+  border-radius:50%;
+  background: rgba(255,255,255,0.15);
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  flex-shrink:0;
+}
+.c3-btn {
+  background:#fff;
+  color:#000;
+  padding: 10px 32px;
+  border-radius: 100px;
+  font-weight:600;
+  font-size: 0.88rem;
+  margin-top:auto;
+  border:none;
+  cursor:pointer;
+  align-self:center;
+  transition: all 0.3s cubic-bezier(.22,1,.36,1);
+}
+.c3-btn:hover {
+  background:#f5f5f5;
+  transform:scale(1.02);
+  box-shadow: 0 8px 24px rgba(255,255,255,0.15);
+}
+.c3-toggle-wrap {
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:12px;
+  width:100%;
+  max-width:1100px;
+  margin-top:32px;
+  padding-right:20px;
+}
+.c3-toggle {
+  width:52px;
+  height:28px;
+  background:#fff;
+  border-radius:100px;
+  position:relative;
+  cursor:pointer;
+  border:none;
+  transition: background 0.3s cubic-bezier(.4,0,.2,1);
+  padding:0;
+}
+.c3-toggle-knob {
+  width:20px;
+  height:20px;
+  background:#000;
+  border-radius:50%;
+  position:absolute;
+  top:4px;
+  left:4px;
+  transition: all 0.3s cubic-bezier(.4,0,.2,1);
+}
+.c3-toggle.active {
+  background: rgba(255,255,255,0.2);
+}
+.c3-toggle.active .c3-toggle-knob {
+  transform: translateX(24px);
+  background:#fff;
+}
+
+@media (max-width:1024px) {
+  .c3-watermark-main {
+    font-size: 3.5rem;
+    filter:none;
+  }
+  .c3-watermark-line-2 {
+    background:none;
+    -webkit-text-fill-color:#00d2ff;
+    color:#00d2ff;
+  }
+  .c3-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    transform: none;
+    width: 100%;
+    padding: 0 20px;
+    gap: 24px;
+  }
+  .c3-card {
+    min-height: auto;
+  }
+  .c3-toggle-wrap {
+    justify-content: center;
+    padding-right: 0;
+  }
+}
+
+@keyframes c3-marquee {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(calc(-50% - 12px)); }
+}
+.c3-marquee-container {
+  overflow: hidden;
+  width: 100vw;
+  position: relative;
+  left: 50%;
+  right: 50%;
+  margin-left: -50vw;
+  margin-right: -50vw;
+  mask-image: linear-gradient(to right, transparent, #000 15%, #000 85%, transparent);
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 15%, #000 85%, transparent);
+}
+.c3-marquee-track {
+  display: flex;
+  gap: 24px;
+  width: max-content;
+  animation: c3-marquee 40s linear infinite;
+  padding: 20px 0;
+}
+.c3-marquee-track:hover {
+  animation-play-state: paused;
+}
+@media (max-width: 1024px) {
+  .c3-marquee-track {
+    animation: none;
+    display: grid;
+    grid-template-columns: 1fr;
+    width: 100%;
+    padding: 0 20px;
+  }
+  .c3-marquee-container {
+    mask-image: none;
+    -webkit-mask-image: none;
+    width: 100%;
+    margin: 0;
+    left: 0;
+    right: 0;
+  }
+}
+
+
+
+/* Phone-first mobile-pwa shell & unified Inter typography system */
+.mobile-pwa-shell {
+  overflow-x: hidden;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 400;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.mobile-pwa-shell h1 {
+  font-family: inherit;
+  font-size: 1.5rem; /* 24px */
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.mobile-pwa-shell h2 {
+  font-family: inherit;
+  font-size: 1.125rem; /* 18px */
+  line-height: 1.3;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.mobile-pwa-shell h3 {
+  font-family: inherit;
+  font-size: 1rem; /* 16px */
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+
+/* Normalize extra-heavy 800/900 weights to 700 for consistent hierarchy */
+.mobile-pwa-shell .font-extrabold,
+.mobile-pwa-shell .font-black {
+  font-weight: 700 !important;
+}
+
+/* Raise micro-labels to readable >=12px (keep compact bottom-nav labels at 11px for 320px fit) */
+.mobile-pwa-shell .text-\[9px\],
+.mobile-pwa-shell .text-\[10px\],
+.mobile-pwa-shell .text-\[11px\] {
+  font-size: 0.75rem !important;
+  line-height: 1.35 !important;
+}
+
+.mobile-pwa-shell nav[aria-label*="Navigation"] .text-\[10px\],
+.mobile-pwa-shell nav[aria-label*="Navigation"] .text-\[11px\] {
+  font-size: 0.6875rem !important; /* 11px */
+  line-height: 1.2 !important;
+}
+
+/* Monospace strictly for coordinates, codes, and IDs */
+.mobile-pwa-shell .font-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (min-width: 640px) {
+  .mobile-pwa-shell .sm\:grid-cols-2,
+  .mobile-pwa-shell .sm\:grid-cols-3,
+  .mobile-pwa-shell .md\:grid-cols-2,
+  .mobile-pwa-shell .md\:grid-cols-3,
+  .mobile-pwa-shell .md\:grid-cols-4,
+  .mobile-pwa-shell .lg\:grid-cols-2,
+  .mobile-pwa-shell .lg\:grid-cols-3,
+  .mobile-pwa-shell .lg\:grid-cols-4,
+  .mobile-pwa-shell .lg\:grid-cols-12,
+  .mobile-pwa-shell .xl\:grid-cols-3,
+  .mobile-pwa-shell .xl\:grid-cols-4 {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .mobile-pwa-shell .md\:col-span-2,
+  .mobile-pwa-shell .lg\:col-span-2,
+  .mobile-pwa-shell .lg\:col-span-3,
+  .mobile-pwa-shell .lg\:col-span-5,
+  .mobile-pwa-shell .lg\:col-span-7,
+  .mobile-pwa-shell .lg\:col-span-8 {
+    grid-column: span 1 / span 1 !important;
+  }
+
+  .mobile-pwa-shell .lg\:flex-row,
+  .mobile-pwa-shell .md\:flex-row {
+    flex-direction: column !important;
+  }
+
+  .mobile-pwa-shell .lg\:w-1\/2 {
+    width: 100% !important;
+  }
+
+  .mobile-pwa-shell .lg\:min-h-screen {
+    min-height: auto !important;
+  }
+}
+
+/* Shared Calm Healthcare Design Tokens for Patient & Driver Mobile PWA */
+.mobile-pwa-shell .ll-card {
+  background-color: var(--ll-surface-primary);
+  border: 1px solid var(--ll-border);
+  border-radius: 1rem;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.mobile-pwa-shell .ll-section-title {
+  font-size: 1.125rem;
+  line-height: 1.3;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.mobile-pwa-shell .ll-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.625rem;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+/* Remove decorative ping animations for calm clinical UI */
+.mobile-pwa-shell .animate-ping {
+  animation: none !important;
+}

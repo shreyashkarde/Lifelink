@@ -36,29 +36,40 @@ import {
   FileText,
 } from 'lucide-react';
 import { LeafletMap, type AmbulanceProviderMarkerItem } from '../LeafletMap';
+import { isValidCoordinate, NAGPUR_VERIFIED_LANDMARKS } from '../../services/locationService';
 import { HeartbeatLoader } from '../ui/HeartbeatLoader';
 import { searchAddress, type GeocodingResult } from '../../utils/geocodingAdapter';
 import { calculateHaversineDistanceKm } from '../../utils/routingAdapter';
+import { useAuth } from '../../context/AuthContext';
 
 interface EmergencySosSectionProps {
   user: any;
-  lat: number;
-  lng: number;
+  lat?: number | null;
+  lng?: number | null;
+  gpsAccuracy?: number | null;
   locLoading: boolean;
-  geoPermission: 'PROMPT' | 'GRANTED' | 'DENIED';
+  geoPermission?: 'PROMPT' | 'GRANTED' | 'DENIED' | 'UNAVAILABLE';
+  locError?: string | null;
+  locationSource?: 'NONE' | 'DEVICE_GPS' | 'MANUAL';
   onDetectLocation: () => void;
   onRequestLocation: () => void;
   onSetCoords: (lat: number, lng: number) => void;
+  onEmergencyCreated?: () => Promise<void> | void;
   activeTrip: any;
   driverLocation: [number, number] | null;
   driverLocationStatus: 'LIVE' | 'STALE' | 'OFFLINE';
   driverLocationTimestamp: number | null;
+  isSimulatedLocation?: boolean;
   nearbyHospitals: any[];
   nearbyAmbulances: any[];
   loadingHospitals: boolean;
   selectedHospital: any;
   onSelectHospital: (hospitalId: string) => void;
+  initialSubTab?: 'SOS' | 'BOOK_AMBULANCE' | 'AI_TRIAGE' | 'RADAR';
+  initialDestinationHospitalId?: string | null;
   socket: any;
+  socketConnected?: boolean;
+  onRetryConnection?: () => Promise<void> | void;
   apiFetch: (url: string, options?: RequestInit) => Promise<any>;
   onCancelTrip: () => Promise<void>;
 }
@@ -67,30 +78,57 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
   user,
   lat,
   lng,
+  gpsAccuracy = null,
   locLoading,
   geoPermission,
+  locError = null,
+  locationSource,
   onDetectLocation,
   onRequestLocation,
   onSetCoords,
+  onEmergencyCreated,
   activeTrip,
   driverLocation,
   driverLocationStatus,
   driverLocationTimestamp,
+  isSimulatedLocation = false,
   nearbyHospitals,
   nearbyAmbulances,
   loadingHospitals,
   selectedHospital,
   onSelectHospital,
+  initialSubTab = 'SOS',
+  initialDestinationHospitalId = null,
   socket,
+  socketConnected = true,
+  onRetryConnection,
   apiFetch,
   onCancelTrip,
 }) => {
+  const effectiveLocationSource: 'NONE' | 'DEVICE_GPS' | 'MANUAL' =
+    locationSource ?? (isValidCoordinate(lat, lng) ? 'MANUAL' : 'NONE');
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [cancellingTrip, setCancellingTrip] = useState(false);
+  const [retryingConn, setRetryingConn] = useState(false);
   // Navigation / Tab inside SOS
-  const [sosSubTab, setSosSubTab] = useState<'SOS' | 'AI_TRIAGE' | 'RADAR'>('SOS');
+  const [sosSubTab, setSosSubTab] = useState<'SOS' | 'BOOK_AMBULANCE' | 'AI_TRIAGE' | 'RADAR'>(initialSubTab);
+  const [bookingHospitalId, setBookingHospitalId] = useState<string>(initialDestinationHospitalId || '');
+
+  useEffect(() => {
+    if (initialSubTab) setSosSubTab(initialSubTab);
+  }, [initialSubTab]);
+
+  useEffect(() => {
+    if (initialDestinationHospitalId) {
+      setBookingHospitalId(initialDestinationHospitalId);
+      setSosSubTab('BOOK_AMBULANCE');
+      onSelectHospital(initialDestinationHospitalId);
+    }
+  }, [initialDestinationHospitalId]);
 
   // Simplified One-Button SOS Test Configuration (+918669202393)
   const EMERGENCY_TEST_PHONE = import.meta.env.VITE_EMERGENCY_TEST_CONTACT_PHONE || '+918669202393';
-  const [isTestModeActive, setIsTestModeActive] = useState(true);
+  const [isTestModeActive, setIsTestModeActive] = useState(false);
   const [testGpsLoading, setTestGpsLoading] = useState(false);
   const [testGpsError, setTestGpsError] = useState<{
     kind: 'INSECURE_CONTEXT' | 'PERMISSION_DENIED' | 'POSITION_UNAVAILABLE' | 'TIMEOUT' | 'UNKNOWN';
@@ -104,12 +142,29 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
   const [testCallInitiated, setTestCallInitiated] = useState(false);
 
   // Ambulance Dispatch Configuration
+  const [emergencyCategory, setEmergencyCategory] = useState<'GENERAL' | 'CARDIAC' | 'TRAUMA' | 'RESPIRATORY'>('GENERAL');
   const [ambulanceTier, setAmbulanceTier] = useState<'BASIC_LIFE_SUPPORT' | 'ADVANCED_LIFE_SUPPORT' | 'OXYGEN_SUPPORT'>(
     'BASIC_LIFE_SUPPORT'
   );
   const [includeMedicalProfile, setIncludeMedicalProfile] = useState(true);
   const [customDispatchNote, setCustomDispatchNote] = useState('');
-  const [isDemoSimulation, setIsDemoSimulation] = useState(false);
+  const { demoModeEnabled } = useAuth();
+  const isDemoUser = Boolean(
+    user?.isDemoSession ||
+    user?.email?.toLowerCase().endsWith('@lifelink.demo') ||
+    user?.email?.toLowerCase().startsWith('demo.') ||
+    user?.name?.toLowerCase().includes('demo patient')
+  );
+  const isGuestInLocalDemo = Boolean(
+    demoModeEnabled &&
+    (user?.isGuestSession || user?.email?.toLowerCase().endsWith('@lifelink.guest'))
+  );
+  const [isDemoSimulation, setIsDemoSimulation] = useState(isDemoUser || isGuestInLocalDemo);
+  useEffect(() => {
+    if (isDemoUser || isGuestInLocalDemo) {
+      setIsDemoSimulation(true);
+    }
+  }, [isDemoUser, isGuestInLocalDemo]);
 
   // Countdown & Dispatch State Machine: 'IDLE' | 'COUNTDOWN' | 'DISPATCHING' | 'ERROR'
   const [dispatchPhase, setDispatchPhase] = useState<'IDLE' | 'COUNTDOWN' | 'DISPATCHING' | 'ERROR'>('IDLE');
@@ -303,43 +358,87 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [dispatchPhase]);
 
-  // 3. Execute Actual Dispatch to Backend via WebSocket
-  const executeFinalDispatch = (tripType: 'SOS' | 'STANDARD' = 'SOS', overrideHospitalId?: string, overrideTier?: string) => {
+  // 3. Execute Authoritative Backend Dispatch (REST with Idempotency + Realtime updates)
+  const executeFinalDispatch = async (tripType: 'SOS' | 'STANDARD' = 'SOS', overrideHospitalId?: string, overrideTier?: string) => {
     setDispatchPhase('DISPATCHING');
+    setDispatchError(null);
     playEmergencyTone();
 
-    if (!navigator.onLine || !socket || !socket.connected) {
+    if (!navigator.onLine) {
       setDispatchPhase('ERROR');
       setDispatchError(
-        'Your device appears offline or disconnected from LifeLink dispatch servers. Please dial 112 directly.'
+        'Your device appears offline. Unable to reach LifeLink dispatch servers. Please dial 112 directly.'
       );
       return;
     }
 
-    // 8-second watchdog timer
-    if (watchdogTimerRef.current) clearTimeout(watchdogTimerRef.current);
-    watchdogTimerRef.current = setTimeout(() => {
-      if (!activeTrip) {
+    if (effectiveLocationSource === 'NONE' || typeof lat !== 'number' || typeof lng !== 'number' || isNaN(lat) || isNaN(lng)) {
+      setDispatchPhase('ERROR');
+      setShowAddressInput(true);
+      setDispatchError(
+        'Pickup location is required before dispatching. Retry GPS, search your address, or pick a Nagpur landmark / map pin below. For a life-threatening emergency, call 112.'
+      );
+      return;
+    }
+
+    const idempotencyKey = `${tripType.toLowerCase()}_${user?.id || 'anon'}_${Date.now()}`;
+    const chosenHospitalId = isDemoSimulation ? undefined : (overrideHospitalId || bookingHospitalId || selectedHospital?.id || undefined);
+    const chosenHospitalObj = isDemoSimulation ? null : ((nearbyHospitals || []).find((h: any) => h.id === chosenHospitalId) || selectedHospital);
+    const chosenTier = overrideTier || ambulanceTier;
+
+    try {
+      const res = await apiFetch('/sos/request', {
+        method: 'POST',
+        body: JSON.stringify({
+          pickupLat: lat,
+          pickupLng: lng,
+          pickupAccuracyMeters: gpsAccuracy,
+          pickupAddress: addressQuery.trim() || undefined,
+          destinationLat: chosenHospitalObj?.lat ?? undefined,
+          destinationLng: chosenHospitalObj?.lng ?? undefined,
+          destinationAddress: chosenHospitalObj?.address || chosenHospitalObj?.name || undefined,
+          tripType,
+          category: emergencyCategory,
+          urgencyLevel:
+            tripType === 'STANDARD'
+              ? 'MODERATE'
+              : emergencyCategory === 'CARDIAC' || emergencyCategory === 'TRAUMA'
+                ? 'CRITICAL'
+                : 'HIGH',
+          requiredAmbulanceType: chosenTier,
+          hospitalId: chosenHospitalId,
+          notes: customDispatchNote.trim() || undefined,
+          idempotencyKey,
+          isDemo: isDemoSimulation,
+        }),
+      });
+
+      if (res?.code === 'NO_ELIGIBLE_AMBULANCE') {
+        await onEmergencyCreated?.();
         setDispatchPhase('ERROR');
         setDispatchError(
-          'Dispatch acknowledgment timed out. Local network may be congested. Please call 112 directly.'
+          res?.message ||
+          (isDemoSimulation
+            ? 'No eligible demo ambulance unit is currently available. Ensure demo.driver@lifelink.test is On Duty, or dial 112 for real emergencies.'
+            : 'No eligible LifeLink ambulances are currently available nearby. Please dial 112 immediately.')
         );
+        return;
       }
-    }, 8000);
 
-    const idempotencyKey = `sos_${user?.id || 'anon'}_${Date.now()}`;
-    socket.emit('sos:trigger', {
-      patientId: user?.id,
-      lat,
-      lng,
-      tripType,
-      ambulanceType: overrideTier || ambulanceTier,
-      hospitalId: overrideHospitalId,
-      notes: customDispatchNote.trim() || undefined,
-      includeMedicalProfile,
-      isDemo: isDemoSimulation,
-      idempotencyKey,
-    });
+      await onEmergencyCreated?.();
+      setDispatchPhase('IDLE');
+      return;
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to create ambulance dispatch request.';
+      if (errMsg.toLowerCase().includes('already have an active')) {
+        await onEmergencyCreated?.();
+        setDispatchPhase('IDLE');
+        return;
+      }
+      setDispatchPhase('ERROR');
+      setDispatchError(`${errMsg} If this is life-threatening, dial 112 immediately.`);
+      return;
+    }
   };
 
   // Reset dispatch state when active trip arrives or ends
@@ -596,20 +695,31 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
               <div className="text-left">
                 <div className="flex items-center gap-1.5">
                   <span className="text-xs font-bold text-slate-800 dark:text-slate-200 font-mono">
-                    {lat.toFixed(4)}, {lng.toFixed(4)}
+                    {effectiveLocationSource !== 'NONE' && isValidCoordinate(lat, lng)
+                      ? `${lat!.toFixed(4)}, ${lng!.toFixed(4)}`
+                      : 'Location Required'}
                   </span>
                   <span
-                    className={`text-[9px] font-bold px-1.5 py-0.2 rounded ${
-                      geoPermission === 'GRANTED'
-                        ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                    className={`text-[9px] font-bold px-1.5 py-0.2 rounded ${effectiveLocationSource === 'DEVICE_GPS' && geoPermission === 'GRANTED'
+                      ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                      : effectiveLocationSource === 'MANUAL' && isValidCoordinate(lat, lng)
+                        ? 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
                         : 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
-                    }`}
+                      }`}
                   >
-                    {geoPermission === 'GRANTED' ? 'GPS Lock' : 'Pilot Center'}
+                    {effectiveLocationSource === 'DEVICE_GPS' && geoPermission === 'GRANTED' && isValidCoordinate(lat, lng)
+                      ? `Live GPS${gpsAccuracy ? ` (±${gpsAccuracy}m)` : ''}`
+                      : effectiveLocationSource === 'MANUAL' && isValidCoordinate(lat, lng)
+                        ? 'Manual Pickup Pin'
+                        : geoPermission === 'DENIED'
+                          ? 'GPS Permission Denied'
+                          : 'Location Unconfirmed'}
                   </span>
                 </div>
                 <span className="text-[10px] text-slate-400 block truncate max-w-[200px]">
-                  {addressQuery || 'Nagpur Pilot Zone, MH'}
+                  {effectiveLocationSource !== 'NONE'
+                    ? addressQuery || (effectiveLocationSource === 'DEVICE_GPS' ? 'Verified device GPS' : 'Selected pickup coordinates')
+                    : 'Share GPS or select a pickup location'}
                 </span>
               </div>
             </div>
@@ -636,6 +746,78 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Location Permission Denied / Unconfirmed Pickup Recovery Banner */}
+        {!activeTrip && (geoPermission === 'DENIED' || geoPermission === 'UNAVAILABLE' || locError || effectiveLocationSource === 'NONE') && (
+          <div className="mt-4 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300/80 dark:border-amber-800/80 space-y-3 text-left">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <h4 className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                    {geoPermission === 'DENIED'
+                      ? 'Browser Location Permission Denied'
+                      : geoPermission === 'UNAVAILABLE'
+                        ? 'Device GPS Position Unavailable'
+                        : 'Confirm Your Pickup Location'}
+                  </h4>
+                  <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 mt-0.5 leading-relaxed">
+                    {locError ||
+                      'Enable browser location access and tap Retry GPS, OR intentionally select your pickup address/landmark below before requesting an ambulance. In a life-threatening emergency, call 112 immediately.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={onRequestLocation}
+                  disabled={locLoading}
+                  className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3 h-3 ${locLoading ? 'animate-spin' : ''}`} />
+                  <span>{locLoading ? 'Locating...' : 'Retry GPS'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAddressInput(true)}
+                  className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-bold cursor-pointer"
+                >
+                  Search Address
+                </button>
+                <a
+                  href="tel:112"
+                  className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                >
+                  <Phone className="w-3 h-3" />
+                  <span>Call 112</span>
+                </a>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-amber-200/70 dark:border-amber-800/60">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300 block mb-1.5">
+                Quick Verified Nagpur Pickup Landmarks (or tap map below):
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {NAGPUR_VERIFIED_LANDMARKS.slice(0, 6).map((lm) => (
+                  <button
+                    key={lm.id}
+                    type="button"
+                    onClick={() => {
+                      onSetCoords(lm.lat, lm.lng);
+                      setAddressQuery(lm.name);
+                      setDispatchError(null);
+                      if (dispatchPhase === 'ERROR') setDispatchPhase('IDLE');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 hover:border-teal-500 text-[11px] font-semibold text-slate-800 dark:text-slate-200 cursor-pointer transition-colors"
+                  >
+                    {lm.name.split('/')[0].trim()}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Address Manual Autocomplete Bar (Collapsible) */}
         {showAddressInput && (
@@ -683,11 +865,10 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
             <button
               type="button"
               onClick={() => setSosSubTab('SOS')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
-                sosSubTab === 'SOS'
-                  ? 'bg-rose-600 text-white shadow-sm shadow-rose-600/30'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${sosSubTab === 'SOS'
+                ? 'bg-rose-600 text-white shadow-sm shadow-rose-600/30'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
             >
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>Emergency SOS</span>
@@ -695,12 +876,23 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
 
             <button
               type="button"
+              onClick={() => setSosSubTab('BOOK_AMBULANCE')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${sosSubTab === 'BOOK_AMBULANCE'
+                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 shadow-sm'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+            >
+              <Ambulance className="w-3.5 h-3.5" />
+              <span>Book Ambulance</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSosSubTab('AI_TRIAGE')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
-                sosSubTab === 'AI_TRIAGE'
-                  ? 'bg-teal-600 text-white shadow-sm shadow-teal-600/30'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${sosSubTab === 'AI_TRIAGE'
+                ? 'bg-teal-600 text-white shadow-sm shadow-teal-600/30'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>AI Symptom Router</span>
@@ -709,138 +901,282 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
             <button
               type="button"
               onClick={() => setSosSubTab('RADAR')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
-                sosSubTab === 'RADAR'
-                  ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${sosSubTab === 'RADAR'
+                ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/30'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
             >
               <Radio className="w-3.5 h-3.5" />
               <span>Live Hospital & Ambulance Map</span>
             </button>
           </div>
-
-          {/* Minimal Test Mode Toggle Switch */}
-          <button
-            type="button"
-            onClick={() => {
-              setIsTestModeActive(!isTestModeActive);
-              resetTestState();
-            }}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 shrink-0 border select-none ${
-              isTestModeActive
-                ? 'bg-amber-500/15 text-amber-900 dark:text-amber-200 border-amber-400/80 shadow-xs'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700'
-            }`}
-            title="Toggle between Live Emergency Dispatch and Safe Test Mode"
-          >
-            <FlaskConical className={`w-3.5 h-3.5 ${isTestModeActive ? 'text-amber-600' : 'text-slate-400'}`} />
-            <span>Test Mode (+918669202393): <strong>{isTestModeActive ? 'ON' : 'OFF'}</strong></span>
-          </button>
         </div>
       </div>
 
       {/* 3. ACTIVE TRIP VIEW (When an emergency is actively running) */}
-      {activeTrip && (
-        <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-900 border-2 border-rose-500/40 shadow-2xl shadow-rose-600/10 space-y-6 animate-in slide-in-from-top-4 duration-300">
-          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
-            <div>
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-extrabold mb-2">
-                <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
-                <span>Active Emergency Dispatch</span>
-              </div>
-              <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-                {activeTrip.tripType === 'SOS' ? 'Code Red Emergency Protocol' : 'Standard Ambulance En Route'}
-              </h2>
-            </div>
+      {activeTrip && (() => {
+        const statusUpper = String(activeTrip.status || 'SEARCHING').toUpperCase();
+        const isPendingAssignment = ['SEARCHING', 'OFFERED', 'PENDING', 'REQUESTED'].includes(statusUpper);
+        const isDemoTrip = Boolean(activeTrip.isDemo);
+        const hasConfirmedDriverLoc = Array.isArray(driverLocation) && isValidCoordinate(driverLocation[0], driverLocation[1]);
+        const confirmedPlate = activeTrip.ambulance?.vehicleNumber || activeTrip.driver?.ambulance?.vehicleNumber;
+        const canCancel = !['PATIENT_PICKED_UP', 'IN_TRANSIT', 'AT_HOSPITAL', 'AT_DESTINATION', 'COMPLETED', 'CANCELLED'].includes(statusUpper);
+        const stepOrder = ['REQUESTED', 'ACCEPTED', 'ARRIVING', 'IN_TRANSIT', 'AT_ER'];
+        const activeStepIdx = isPendingAssignment
+          ? 0
+          : statusUpper === 'ACCEPTED' || statusUpper === 'DISPATCHED'
+            ? 1
+            : statusUpper === 'ARRIVING' || statusUpper === 'AMBULANCE_ARRIVING'
+              ? 2
+              : statusUpper === 'PATIENT_PICKED_UP' || statusUpper === 'IN_TRANSIT'
+                ? 3
+                : 4;
 
-            <div className="flex items-center gap-3">
-              <div className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-mono font-bold text-slate-700 dark:text-slate-300">
-                Status: <span className="text-rose-600 dark:text-rose-400 uppercase">{activeTrip.status}</span>
-              </div>
-              {activeTrip.etaMinutes && (
-                <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950 text-xs font-mono font-bold text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                  ETA: ~{activeTrip.etaMinutes} min
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Assigned Bay / Doctor Notification */}
-          {activeTrip.assignedBay && (
-            <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-4 text-emerald-900 dark:text-emerald-200">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-900 flex items-center justify-center font-bold text-emerald-700 dark:text-emerald-300 shrink-0">
-                  🏥
-                </div>
+        return (
+          <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-900 border-2 border-rose-500/40 shadow-2xl shadow-rose-600/10 space-y-6 animate-in slide-in-from-top-4 duration-300">
+            {isDemoTrip && (
+              <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/50 border-2 border-amber-400 text-amber-900 dark:text-amber-200 text-xs flex items-center gap-2.5">
+                <FlaskConical className="w-4 h-4 text-amber-600 shrink-0" />
                 <div>
-                  <span className="text-xs font-bold block uppercase tracking-wide">
-                    Hospital Trauma Bay Allocated: {activeTrip.assignedBay}
-                  </span>
-                  <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                    Physician Team: {activeTrip.doctorName || 'Emergency Trauma Team on Standby'}
+                  <strong className="uppercase tracking-wider">Test / Demo Dispatch Mode</strong>
+                  <span className="block text-[11px] opacity-90">
+                    Isolated to verified demo driver &amp; demo vehicle units with genuine browser GPS when permitted. Real ambulance operators and alerts are never contacted. For a real emergency, call 112.
                   </span>
                 </div>
               </div>
-              <span className="text-[10px] font-mono font-bold px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-900 text-emerald-800 dark:text-emerald-200">
-                ER READY
-              </span>
-            </div>
-          )}
+            )}
 
-          {/* Real-time Map tracking */}
-          <div className="h-72 sm:h-80 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-inner">
-            <LeafletMap
-              patientLoc={[activeTrip.pickupLat || lat, activeTrip.pickupLng || lng]}
-              driverLoc={driverLocation}
-              hospitalLoc={activeTrip.hospital ? [activeTrip.hospital.lat, activeTrip.hospital.lng] : null}
-              status={activeTrip.status}
-              zoom={13}
-            />
-          </div>
-
-          {/* Driver contact & vehicle summary */}
-          <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-xl bg-blue-600 text-white flex items-center justify-center font-bold text-lg shrink-0">
-                🚑
+            {!socketConnected && (
+              <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Realtime socket disconnected — automatically reconnecting and polling server state. For a life-threatening emergency, call 112.
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onRetryConnection && (
+                    <button
+                      type="button"
+                      disabled={retryingConn}
+                      onClick={async () => {
+                        setRetryingConn(true);
+                        try {
+                          await onRetryConnection();
+                        } finally {
+                          setRetryingConn(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${retryingConn ? 'animate-spin' : ''}`} />
+                      <span>Retry Sync</span>
+                    </button>
+                  )}
+                  <a
+                    href="tel:112"
+                    className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
+                  >
+                    Call 112
+                  </a>
+                </div>
               </div>
+            )}
+
+            {cancelError && (
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2">
+                <span>{cancelError}</span>
+                <button type="button" onClick={() => setCancelError(null)} className="font-bold underline cursor-pointer">
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
               <div>
-                <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                  {activeTrip.driver?.name || 'Assigned Paramedic Unit'}
-                </h4>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Plate: {activeTrip.driver?.ambulance?.vehicleNumber || 'Dispatching Unit'} •{' '}
-                  {activeTrip.hospital?.name || 'Nearest Verified Hospital'}
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-extrabold mb-2">
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
+                  <span>{isDemoTrip ? 'Simulated Test Dispatch' : isPendingAssignment ? 'Dispatch Request Active' : 'Confirmed Emergency Dispatch'}</span>
+                  <span className="font-mono opacity-80">#{activeTrip.id?.slice(0, 8)}</span>
+                </div>
+                <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+                  {isPendingAssignment
+                    ? statusUpper === 'OFFERED'
+                      ? 'Offer Sent — Awaiting Driver Confirmation'
+                      : 'Searching Nearest Eligible Verified Ambulance'
+                    : statusUpper === 'AMBULANCE_ARRIVING' || statusUpper === 'ARRIVING'
+                      ? 'Ambulance Arriving at Pickup'
+                      : statusUpper === 'PATIENT_PICKED_UP' || statusUpper === 'IN_TRANSIT'
+                        ? 'Patient In Transit to Destination ER'
+                        : statusUpper === 'AT_DESTINATION' || statusUpper === 'AT_HOSPITAL'
+                          ? 'Arrived at Emergency Entrance'
+                          : 'Confirmed Ambulance En Route'}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {activeTrip.category ? `Emergency Type: ${activeTrip.category} • ` : ''}
+                  {activeTrip.pickupAccuracyMeters ? `Pickup GPS ±${Math.round(activeTrip.pickupAccuracyMeters)}m` : 'Confirmed Pickup Coordinates'}
                 </p>
               </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-mono font-bold text-slate-700 dark:text-slate-300">
+                  Status: <span className="text-rose-600 dark:text-rose-400 uppercase">{statusUpper.replace(/_/g, ' ')}</span>
+                </div>
+                {activeTrip.hospitalAcknowledgedAt ? (
+                  <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950 text-xs font-bold text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                    ER Acknowledged
+                  </div>
+                ) : activeTrip.hospitalId ? (
+                  <div className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950 text-xs font-bold text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                    Awaiting ER Ack
+                  </div>
+                ) : null}
+                {hasConfirmedDriverLoc && isValidCoordinate(activeTrip.pickupLat ?? lat, activeTrip.pickupLng ?? lng) ? (
+                  <div className="px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950 text-xs font-mono font-bold text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                    Straight-line approx: {calculateHaversineDistanceKm(activeTrip.pickupLat || lat!, activeTrip.pickupLng || lng!, driverLocation![0], driverLocation![1])} km ({isSimulatedLocation ? 'SIMULATED DEMO' : driverLocationStatus})
+                  </div>
+                ) : !isPendingAssignment ? (
+                  <div className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300">
+                    Awaiting live driver GPS fix
+                  </div>
+                ) : null}
+                {activeTrip.etaMinutes && !isPendingAssignment && (
+                  <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950 text-xs font-mono font-bold text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                    Est. ~{activeTrip.etaMinutes} min
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="flex items-center gap-2 w-full sm:w-auto">
-              {activeTrip.driver?.phone && (
+            {/* 5-Stage Real-Time Lifecycle Stepper */}
+            <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
+              {stepOrder.map((label, idx) => {
+                const done = idx < activeStepIdx;
+                const current = idx === activeStepIdx;
+                const niceLabels = ['Offer Sent', 'Accepted', 'Arriving', 'In Transit', 'At Hospital'];
+                return (
+                  <div
+                    key={label}
+                    className={`px-2 py-2 rounded-xl border text-center transition-colors ${current
+                        ? 'bg-rose-600 text-white border-rose-600 font-bold shadow-xs'
+                        : done
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 font-semibold'
+                          : 'bg-slate-50 dark:bg-slate-800/50 text-slate-400 border-slate-200 dark:border-slate-800'
+                      }`}
+                  >
+                    <span className="text-[10px] sm:text-xs block truncate">{niceLabels[idx]}</span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Assigned Bay / Doctor Notification */}
+            {activeTrip.assignedBay && (
+              <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-4 text-emerald-900 dark:text-emerald-200">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-900 flex items-center justify-center font-bold text-emerald-700 dark:text-emerald-300 shrink-0">
+                    🏥
+                  </div>
+                  <div>
+                    <span className="text-xs font-bold block uppercase tracking-wide">
+                      Hospital Trauma Bay Allocated: {activeTrip.assignedBay}
+                    </span>
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                      Physician Team: {activeTrip.doctorName || 'Emergency Trauma Team on Standby'}
+                    </span>
+                  </div>
+                </div>
+                <span className="text-[10px] font-mono font-bold px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-900 text-emerald-800 dark:text-emerald-200">
+                  ER READY
+                </span>
+              </div>
+            )}
+
+            {/* Real-time Map tracking */}
+            <div className="h-72 sm:h-80 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-inner">
+              <LeafletMap
+                patientLoc={
+                  isValidCoordinate(activeTrip.pickupLat, activeTrip.pickupLng)
+                    ? [activeTrip.pickupLat, activeTrip.pickupLng]
+                    : isValidCoordinate(lat, lng)
+                      ? [lat!, lng!]
+                      : null
+                }
+                driverLoc={hasConfirmedDriverLoc ? driverLocation : null}
+                hospitalLoc={activeTrip.hospital && isValidCoordinate(activeTrip.hospital.lat, activeTrip.hospital.lng) ? [activeTrip.hospital.lat, activeTrip.hospital.lng] : null}
+                status={activeTrip.status}
+                zoom={13}
+              />
+            </div>
+
+            {/* Driver contact & vehicle summary */}
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className={`w-11 h-11 rounded-xl ${isPendingAssignment ? 'bg-amber-600' : 'bg-blue-600'} text-white flex items-center justify-center font-bold text-lg shrink-0`}>
+                  🚑
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    {isPendingAssignment
+                      ? 'Awaiting Driver Acceptance'
+                      : activeTrip.driver?.name || 'Confirmed Driver'}
+                  </h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {isPendingAssignment
+                      ? 'An offer has been sent to the closest eligible verified driver.'
+                      : `Plate: ${confirmedPlate || 'Assigned Unit'} • ${activeTrip.hospital?.name || 'Nearest Verified Hospital'}`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                {!isPendingAssignment && activeTrip.driver?.phone && (
+                  <a
+                    href={`tel:${activeTrip.driver.phone}`}
+                    className="flex-1 sm:flex-initial px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    <span>Call Driver ({activeTrip.driver.phone})</span>
+                  </a>
+                )}
                 <a
-                  href={`tel:${activeTrip.driver.phone}`}
-                  className="flex-1 sm:flex-initial px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                  href="tel:112"
+                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center justify-center gap-1.5"
                 >
                   <Phone className="w-3.5 h-3.5" />
-                  <span>Call Paramedic</span>
+                  <span>Call 112</span>
                 </a>
-              )}
-              <button
-                type="button"
-                onClick={async () => {
-                  if (window.confirm('Are you sure you want to cancel this emergency ambulance request?')) {
-                    await onCancelTrip();
-                  }
-                }}
-                className="flex-1 sm:flex-initial px-4 py-2 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950 font-bold text-xs transition-colors cursor-pointer"
-              >
-                Cancel Emergency
-              </button>
+                {canCancel ? (
+                  <button
+                    type="button"
+                    disabled={cancellingTrip}
+                    onClick={async () => {
+                      if (window.confirm('Are you sure you want to cancel this emergency ambulance request?')) {
+                        setCancelError(null);
+                        setCancellingTrip(true);
+                        try {
+                          await onCancelTrip();
+                        } catch (err: any) {
+                          setCancelError(err?.message || 'Unable to cancel request cleanly.');
+                        } finally {
+                          setCancellingTrip(false);
+                        }
+                      }
+                    }}
+                    className="flex-1 sm:flex-initial px-4 py-2 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950 font-bold text-xs transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {cancellingTrip ? 'Cancelling...' : 'Cancel Emergency'}
+                  </button>
+                ) : (
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 px-2">
+                    Transport in progress
+                  </span>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 4. MAIN WORKFLOW: SUB-TAB 'SOS' (When no active trip is running) */}
       {!activeTrip && sosSubTab === 'SOS' && (
@@ -1120,19 +1456,64 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
                   </p>
                 </div>
               )}
+
+              {/* STATE 4: ERROR / OFFLINE FALLBACK */}
+              {dispatchPhase === 'ERROR' && (
+                <div className="text-center py-8 space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400 flex items-center justify-center mx-auto">
+                    <AlertCircle className="w-6 h-6" />
+                  </div>
+                  <h3 className="text-lg font-extrabold text-slate-900 dark:text-slate-100">
+                    Dispatch Could Not Be Completed
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                    {dispatchError || 'Unable to confirm ambulance dispatch. Please retry or call 112 directly.'}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDispatchError(null);
+                        setDispatchPhase('IDLE');
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 font-bold text-xs uppercase tracking-wider cursor-pointer"
+                    >
+                      Try Again
+                    </button>
+                    <a
+                      href="tel:112"
+                      className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs uppercase tracking-wider"
+                    >
+                      Call 112 Emergency
+                    </a>
+                  </div>
+                </div>
+              )}
             </div>
 
-            {/* Bottom: Simulation Toggle and Verification Integrity */}
+            {/* Bottom: Demo Mode Toggle and Verification Integrity */}
+            {isDemoSimulation && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                <FlaskConical className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  <strong>TEST / DEMO DISPATCH ENABLED:</strong> SOS offers route strictly to isolated demo drivers &amp; vehicles (never real ambulance operators). Location reflects genuine browser GPS when permitted.
+                </span>
+              </div>
+            )}
+
             <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-slate-500">
               <label className="flex items-center gap-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={isDemoSimulation}
-                  onChange={(e) => setIsDemoSimulation(e.target.checked)}
-                  className="rounded border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer"
+                  disabled={isDemoUser}
+                  onChange={(e) => {
+                    if (!isDemoUser) setIsDemoSimulation(e.target.checked);
+                  }}
+                  className="rounded border-slate-300 text-teal-600 focus:ring-teal-500 cursor-pointer disabled:opacity-60"
                 />
                 <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                  Simulation sandbox mode (test without contacting real paramedics)
+                  Safe Demo Dispatch Mode (demo drivers &amp; vehicles only — never use for real emergencies)
                 </span>
               </label>
 
@@ -1145,6 +1526,36 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
           {/* RIGHT COLUMN: STRUCTURED AMBULANCE REQUEST PANEL (5 COLS) */}
           <div className="lg:col-span-5 p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xl shadow-slate-950/5 flex flex-col justify-between space-y-5">
             <div>
+              <div className="mb-4">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 uppercase tracking-wider">
+                    Emergency Category
+                  </h3>
+                  <span className="text-[10px] font-semibold text-rose-600 dark:text-rose-400">
+                    Prioritizes Fleet Matching
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {(['GENERAL', 'CARDIAC', 'TRAUMA', 'RESPIRATORY'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => {
+                        setEmergencyCategory(cat);
+                        if (cat === 'CARDIAC' || cat === 'TRAUMA') setAmbulanceTier('ADVANCED_LIFE_SUPPORT');
+                        else if (cat === 'RESPIRATORY') setAmbulanceTier('OXYGEN_SUPPORT');
+                      }}
+                      className={`px-2 py-2 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${emergencyCategory === cat
+                        ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-500 text-rose-700 dark:text-rose-300'
+                        : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex items-center justify-between mb-4">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 uppercase tracking-wider">
                   Ambulance Support Tier
@@ -1184,11 +1595,10 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
                     <div
                       key={item.tier}
                       onClick={() => setAmbulanceTier(item.tier)}
-                      className={`p-3.5 rounded-2xl border transition-all cursor-pointer ${
-                        isSelected
-                          ? 'border-teal-500 bg-teal-50/40 dark:bg-teal-950/30 ring-2 ring-teal-500/20 shadow-sm'
-                          : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40'
-                      }`}
+                      className={`p-3.5 rounded-2xl border transition-all cursor-pointer ${isSelected
+                        ? 'border-teal-500 bg-teal-50/40 dark:bg-teal-950/30 ring-2 ring-teal-500/20 shadow-sm'
+                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40'
+                        }`}
                     >
                       <div className="flex items-center justify-between mb-1">
                         <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
@@ -1225,7 +1635,7 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
                   <div className="text-[11px] text-slate-600 dark:text-slate-400 grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-200/60 dark:border-slate-700/60">
                     <div>
                       <span className="text-[10px] text-slate-400 block">Blood Group:</span>
-                      <strong className="text-slate-800 dark:text-slate-200 font-bold">{medProfile?.bloodGroup || 'O+'}</strong>
+                      <strong className="text-slate-800 dark:text-slate-200 font-bold">{medProfile?.bloodGroup || 'Not recorded'}</strong>
                     </div>
                     <div>
                       <span className="text-[10px] text-slate-400 block">Known Allergies:</span>
@@ -1255,16 +1665,223 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
             <div className="pt-3">
               <button
                 type="button"
-                onClick={() => executeFinalDispatch('STANDARD')}
+                onClick={() => setSosSubTab('BOOK_AMBULANCE')}
                 disabled={dispatchPhase !== 'IDLE'}
                 className="w-full h-11 rounded-xl bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white text-white dark:text-slate-900 font-bold text-xs uppercase tracking-wider transition-all shadow-md active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               >
-                <span>Request Ambulance</span>
+                <span>Structured Ambulance Booking</span>
                 <Send className="w-3.5 h-3.5" />
               </button>
               <p className="text-[10px] text-center text-slate-400 mt-2">
-                Locates active approved vehicles within 12 km.
+                Set pickup pin, destination hospital &amp; dispatch tier.
               </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 4.5 SUB-TAB 'BOOK_AMBULANCE': STRUCTURED PATIENT AMBULANCE BOOKING */}
+      {!activeTrip && sosSubTab === 'BOOK_AMBULANCE' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-6 p-6 sm:p-7 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xl shadow-slate-950/5 space-y-5">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-teal-600 dark:text-teal-400 block">
+                  Scheduled / Non-SOS Medical Transport
+                </span>
+                <h2 className="text-xl font-extrabold text-slate-900 dark:text-slate-100 mt-0.5">
+                  Book Verified Ambulance
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Select pickup point, destination hospital, and required equipment tier.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSosSubTab('SOS')}
+                className="text-xs font-bold text-rose-600 hover:underline cursor-pointer shrink-0"
+              >
+                Need Instant SOS?
+              </button>
+            </div>
+
+            {dispatchPhase === 'ERROR' && dispatchError && (
+              <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2 flex-1">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-2">
+                    <p className="font-bold">{dispatchError}</p>
+                    <a
+                      href="tel:112"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
+                    >
+                      <Phone className="w-3 h-3" />
+                      <span>Call 112 Emergency</span>
+                    </a>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDispatchPhase('IDLE');
+                    setDispatchError(null);
+                  }}
+                  className="text-[11px] font-bold underline cursor-pointer shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {/* Step 1: Pickup Location */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                  1. Pickup Coordinates / Address
+                </label>
+                <button
+                  type="button"
+                  onClick={onRequestLocation}
+                  disabled={locLoading}
+                  className="text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+                >
+                  {locLoading ? 'Detecting GPS...' : 'Use Live GPS'}
+                </button>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                    {isValidCoordinate(lat, lng) ? `${lat!.toFixed(5)}, ${lng!.toFixed(5)}` : 'Location not set'}
+                  </span>
+                  <span className="text-[10px] font-semibold text-slate-500">
+                    {geoPermission === 'GRANTED' ? 'GPS Verified' : 'Map / Address Pin'}
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  value={addressQuery}
+                  onChange={(e) => handleAddressSearch(e.target.value)}
+                  placeholder="Search Nagpur locality or street pickup (or click the map on the right)..."
+                  className="w-full h-9 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-teal-500"
+                />
+                {addressResults.length > 0 && (
+                  <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                    {addressResults.map((item, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => handleSelectAddress(item)}
+                        className="w-full text-left p-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <p className="font-semibold text-slate-800 dark:text-slate-200 truncate">{item.displayName}</p>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Step 2: Destination Hospital */}
+            <div className="space-y-1.5">
+              <label className="text-xs font-extrabold uppercase tracking-wider text-slate-500 block">
+                2. Destination Hospital (Optional)
+              </label>
+              <select
+                value={bookingHospitalId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setBookingHospitalId(id);
+                  if (id) onSelectHospital(id);
+                }}
+                className="w-full h-10 px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-slate-100 outline-none focus:border-teal-500"
+              >
+                <option value="">Nearest Eligible Hospital (Automatic)</option>
+                {(nearbyHospitals || []).map((hosp: any) => (
+                  <option key={hosp.id} value={hosp.id}>
+                    {hosp.name} {hosp.locality ? `— ${hosp.locality}` : ''}
+                    {hosp.distanceKm !== undefined && hosp.distanceKm !== null ? ` (${hosp.distanceKm} km)` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Step 3: Care Tier & Notes */}
+            <div className="space-y-2">
+              <label className="text-xs font-extrabold uppercase tracking-wider text-slate-500 block">
+                3. Ambulance Care Tier
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { id: 'BASIC_LIFE_SUPPORT', title: 'BLS Unit', sub: 'Basic transport' },
+                  { id: 'ADVANCED_LIFE_SUPPORT', title: 'ALS ICU', sub: 'Ventilator & cardiac' },
+                  { id: 'OXYGEN_SUPPORT', title: 'O2 Support', sub: 'Oxygen cylinder' },
+                ].map((tier) => (
+                  <button
+                    key={tier.id}
+                    type="button"
+                    onClick={() => setAmbulanceTier(tier.id as any)}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${ambulanceTier === tier.id
+                      ? 'border-teal-500 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 ring-1 ring-teal-500'
+                      : 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 text-slate-700 dark:text-slate-300'
+                      }`}
+                  >
+                    <p className="text-xs font-extrabold">{tier.title}</p>
+                    <p className="text-[10px] opacity-80">{tier.sub}</p>
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={customDispatchNote}
+                onChange={(e) => setCustomDispatchNote(e.target.value)}
+                placeholder="Patient mobility note, floor number, or stretcher request..."
+                className="w-full h-9 px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-teal-500"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => executeFinalDispatch('STANDARD', bookingHospitalId || undefined, ambulanceTier)}
+              disabled={dispatchPhase !== 'IDLE'}
+              className="w-full h-11 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-extrabold text-xs uppercase tracking-wider transition-all shadow-lg shadow-teal-600/20 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Ambulance className="w-4 h-4" />
+              <span>{dispatchPhase === 'DISPATCHING' ? 'Dispatching Unit...' : 'Confirm Ambulance Booking'}</span>
+            </button>
+          </div>
+
+          {/* Interactive Pin-on-Map & Destination Preview */}
+          <div className="lg:col-span-6 p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xl space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100">
+                  Interactive Pickup & Destination Map
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Click anywhere on the map to adjust your pickup pin.
+                </p>
+              </div>
+              <span className="text-[10px] font-mono font-bold px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                Pin: {isValidCoordinate(lat, lng) ? `${lat!.toFixed(4)}, ${lng!.toFixed(4)}` : 'Pending'}
+              </span>
+            </div>
+            <div className="h-80 sm:h-96 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800">
+              <LeafletMap
+                center={isValidCoordinate(lat, lng) ? [lat!, lng!] : undefined}
+                zoom={13}
+                patientLoc={isValidCoordinate(lat, lng) ? [lat!, lng!] : null}
+                hospitals={nearbyHospitals || []}
+                ambulances={nearbyAmbulances || []}
+                ambulanceProviders={ambulanceProviders}
+                selectedHospitalId={bookingHospitalId || selectedHospital?.id || undefined}
+                onSelectHospital={(hId) => {
+                  setBookingHospitalId(hId);
+                  onSelectHospital(hId);
+                }}
+                onMapClick={(coords) => {
+                  onSetCoords(coords.lat, coords.lng);
+                }}
+              />
             </div>
           </div>
         </div>
@@ -1426,7 +2043,7 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
           {/* Interactive Leaflet Map Container */}
           <div ref={mapContainerRef} className={`w-full rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 shadow-inner transition-all duration-300 ${isMapExpanded ? 'h-[500px]' : 'h-80 sm:h-96'}`}>
             <LeafletMap
-              patientLoc={[lat, lng]}
+              patientLoc={isValidCoordinate(lat, lng) ? [lat!, lng!] : null}
               hospitals={nearbyHospitals}
               ambulances={nearbyAmbulances}
               ambulanceProviders={ambulanceProviders}
@@ -1447,11 +2064,10 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
                 <button
                   type="button"
                   onClick={() => setFacilityViewTab('HOSPITALS')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                    facilityViewTab === 'HOSPITALS'
-                      ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${facilityViewTab === 'HOSPITALS'
+                    ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                    }`}
                 >
                   <Building2 className="w-3.5 h-3.5 text-emerald-600" />
                   <span>Verified Hospitals ({nearbyHospitals.length})</span>
@@ -1459,11 +2075,10 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
                 <button
                   type="button"
                   onClick={() => setFacilityViewTab('AMBULANCE_DESKS')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                    facilityViewTab === 'AMBULANCE_DESKS'
-                      ? 'bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                  }`}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${facilityViewTab === 'AMBULANCE_DESKS'
+                    ? 'bg-white dark:bg-slate-900 text-purple-700 dark:text-purple-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                    }`}
                 >
                   <Ambulance className="w-3.5 h-3.5 text-purple-600" />
                   <span>Ambulance Stations ({ambulanceProviders.length})</span>
@@ -1510,11 +2125,10 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
                           id={`sos-hospital-${h.id}`}
                           key={h.id}
                           onClick={() => handleSelectHospital(h.id)}
-                          className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between ${
-                            isSelected
-                              ? 'border-emerald-500 bg-emerald-50/40 dark:bg-emerald-950/30 ring-2 ring-emerald-500/20 shadow-md'
-                              : 'border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700'
-                          }`}
+                          className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between ${isSelected
+                            ? 'border-emerald-500 bg-emerald-50/40 dark:bg-emerald-950/30 ring-2 ring-emerald-500/20 shadow-md'
+                            : 'border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700'
+                            }`}
                         >
                           <div>
                             {isSelected && (
@@ -1608,11 +2222,10 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
                           id={`sos-ambulance-${amb.id}`}
                           key={amb.id}
                           onClick={() => handleSelectAmbulanceCard(amb.id)}
-                          className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between ${
-                            isSelected
-                              ? 'border-purple-500 bg-purple-50/40 dark:bg-purple-950/30 ring-2 ring-purple-500/20 shadow-md'
-                              : 'border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700'
-                          }`}
+                          className={`p-3.5 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between ${isSelected
+                            ? 'border-purple-500 bg-purple-50/40 dark:bg-purple-950/30 ring-2 ring-purple-500/20 shadow-md'
+                            : 'border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700'
+                            }`}
                         >
                           <div>
                             {isSelected && (
@@ -1627,15 +2240,14 @@ export const EmergencySosSection: React.FC<EmergencySosSectionProps> = ({
                               </h4>
                             </div>
                             <div className="flex items-center gap-1.5 mb-1">
-                              <span className={`text-4xs font-bold px-1.5 py-0.5 rounded ${
-                                isHelpline
-                                  ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
-                                  : amb.operatorType === 'HOSPITAL_OPERATED'
+                              <span className={`text-4xs font-bold px-1.5 py-0.5 rounded ${isHelpline
+                                ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                : amb.operatorType === 'HOSPITAL_OPERATED'
                                   ? 'bg-purple-100 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300'
                                   : amb.operatorType === 'NGO_CHARITABLE'
-                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                  : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                              }`}>
+                                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                    : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                                }`}>
                                 {isHelpline ? 'Govt Helpline' : amb.operatorType === 'HOSPITAL_OPERATED' ? 'Hospital Fleet' : amb.operatorType === 'NGO_CHARITABLE' ? 'NGO / Charitable' : 'Private 24x7'}
                               </span>
                               <span className="text-3xs text-slate-400 truncate">

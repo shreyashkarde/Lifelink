@@ -15,18 +15,32 @@ import SuperAdminDashboard from './pages/SuperAdminDashboard';
 import AdminLogin from './pages/AdminLogin';
 import SuperAdminLogin from './pages/SuperAdminLogin';
 import HospitalRegister from './pages/HospitalRegister';
+import DriverRegister from './pages/DriverRegister';
 import Unauthorized from './pages/Unauthorized';
+import {
+  getLoginPathForAllowedRoles,
+  isRoleAllowedForRoute,
+  normalizeUserRole,
+} from './utils/roleRouting';
 import NotFound from './pages/NotFound';
 import OperatorDashboard from './pages/OperatorDashboard';
 import PublicEmergencyMedicalId from './pages/PublicEmergencyMedicalId';
 import PublicTripShare from './pages/PublicTripShare';
 import ForgotPassword from './pages/ForgotPassword';
+import DoctorLogin from './pages/DoctorLogin';
+import DriverLogin from './pages/DriverLogin';
+import DoctorRegister from './pages/DoctorRegister';
+import DoctorDashboard from './pages/DoctorDashboard';
+import DemoEntry from './pages/DemoEntry';
+import GuestSos from './pages/GuestSos';
 
-// Feature 1: Global Alt+A Shortcut for Hidden Super Admin Gateway
+// Feature 1: Global Alt+A Shortcut for Hidden Super Admin Gateway (disabled in Demo Mode)
 const GlobalKeyboardShortcuts: React.FC = () => {
   const navigate = useNavigate();
+  const { demoModeEnabled } = useAuth();
 
   useEffect(() => {
+    if (demoModeEnabled) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && (e.key === 'a' || e.key === 'A')) {
         e.preventDefault();
@@ -36,7 +50,7 @@ const GlobalKeyboardShortcuts: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [navigate]);
+  }, [navigate, demoModeEnabled]);
 
   return null;
 };
@@ -46,7 +60,7 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode; allowedRoles: string
   children,
   allowedRoles,
 }) => {
-  const { user, loading } = useAuth();
+  const { user, loading, demoModeEnabled } = useAuth();
   const location = useLocation();
 
   if (loading) {
@@ -61,36 +75,49 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode; allowedRoles: string
   }
 
   if (!user) {
-    // Route unauthenticated visitors to their designated portal, preserving destination
-    if (allowedRoles.includes('SUPER_ADMIN')) {
-      return <Navigate to="/super-admin/login" state={{ from: location }} replace />;
-    }
-    if (allowedRoles.includes('ADMIN_HOSPITAL')) {
-      return <Navigate to="/admin/login" state={{ from: location }} replace />;
-    }
-    return <Navigate to="/login" state={{ from: location }} replace />;
+    // Route unauthenticated visitors to their designated portal login, preserving destination
+    return (
+      <Navigate
+        to={getLoginPathForAllowedRoles(allowedRoles)}
+        state={{ from: location }}
+        replace
+      />
+    );
   }
 
-  if (!allowedRoles.includes(user.role)) {
-    // Allow SUPER_ADMIN to inspect hospital admin views
-    if (user.role === 'SUPER_ADMIN' && allowedRoles.includes('ADMIN_HOSPITAL')) {
-      return <>{children}</>;
-    }
-
-    return <Navigate to="/unauthorized" replace />;
+  if (!isRoleAllowedForRoute(normalizeUserRole(user.role), allowedRoles)) {
+    return <Navigate to="/unauthorized" state={{ from: location }} replace />;
   }
 
   return <>{children}</>;
 };
 
 function AppRoutes() {
+  const { loading, demoModeEnabled } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-900 flex items-center justify-center text-gray-900 dark:text-slate-100 transition-colors">
+        <div className="flex flex-col items-center gap-5">
+          <HeartbeatLoader size="large" />
+          <span className="text-sm font-semibold tracking-wide text-slate-500 dark:text-slate-400">Loading LifeLink...</span>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <Routes>
       <Route path="/" element={<Landing />} />
+      <Route path="/demo" element={demoModeEnabled ? <DemoEntry /> : <Landing />} />
       <Route path="/login" element={<Login />} />
+      <Route path="/driver/login" element={<DriverLogin />} />
       <Route path="/register" element={<Register />} />
       <Route path="/forgot-password" element={<ForgotPassword />} />
+      <Route path="/register-driver" element={<DriverRegister />} />
       <Route path="/register-hospital" element={<HospitalRegister />} />
+      <Route path="/doctor/login" element={<DoctorLogin />} />
+      <Route path="/doctor/register" element={<DoctorRegister />} />
       <Route path="/admin/login" element={<AdminLogin />} />
       <Route path="/super-admin-login" element={<SuperAdminLogin />} />
       <Route path="/super-admin/login" element={<SuperAdminLogin />} />
@@ -98,6 +125,7 @@ function AppRoutes() {
       <Route path="/medical-id" element={<PublicEmergencyMedicalId />} />
       <Route path="/track-trip" element={<PublicTripShare />} />
       <Route path="/trip-share" element={<PublicTripShare />} />
+      <Route path="/sos/guest" element={<GuestSos />} />
 
       <Route
         path="/patient"
@@ -107,7 +135,7 @@ function AppRoutes() {
           </ProtectedRoute>
         }
       />
-      
+
       <Route
         path="/driver"
         element={
@@ -175,6 +203,24 @@ function AppRoutes() {
         element={
           <ProtectedRoute allowedRoles={['OPERATOR_ADMIN', 'SUPER_ADMIN']}>
             <OperatorDashboard />
+          </ProtectedRoute>
+        }
+      />
+
+      {/* Independent Doctor Workstation Routes */}
+      <Route
+        path="/doctor"
+        element={
+          <ProtectedRoute allowedRoles={['DOCTOR', 'SUPER_ADMIN']}>
+            <DoctorDashboard />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/doctor/dashboard"
+        element={
+          <ProtectedRoute allowedRoles={['DOCTOR', 'SUPER_ADMIN']}>
+            <DoctorDashboard />
           </ProtectedRoute>
         }
       />

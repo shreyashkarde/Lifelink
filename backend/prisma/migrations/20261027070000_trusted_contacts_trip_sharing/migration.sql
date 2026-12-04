@@ -1,14 +1,21 @@
 -- AlterTable EmergencyContact
-ALTER TABLE "EmergencyContact" ADD COLUMN IF NOT EXISTS "email" TEXT;
-ALTER TABLE "EmergencyContact" ADD COLUMN IF NOT EXISTS "isVerified" BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE "EmergencyContact" ADD COLUMN IF NOT EXISTS "verifiedAt" TIMESTAMP(3);
-ALTER TABLE "EmergencyContact" ADD COLUMN IF NOT EXISTS "canReceiveTripUpdates" BOOLEAN NOT NULL DEFAULT true;
-ALTER TABLE "EmergencyContact" ADD COLUMN IF NOT EXISTS "notifyOnSos" BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE IF EXISTS "EmergencyContact" ADD COLUMN IF NOT EXISTS "email" TEXT;
+ALTER TABLE IF EXISTS "EmergencyContact" ADD COLUMN IF NOT EXISTS "isVerified" BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE IF EXISTS "EmergencyContact" ADD COLUMN IF NOT EXISTS "verifiedAt" TIMESTAMP(3);
+ALTER TABLE IF EXISTS "EmergencyContact" ADD COLUMN IF NOT EXISTS "canReceiveTripUpdates" BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE IF EXISTS "EmergencyContact" ADD COLUMN IF NOT EXISTS "notifyOnSos" BOOLEAN NOT NULL DEFAULT true;
 
 -- AlterEnum NotificationStatus
-ALTER TYPE "NotificationStatus" ADD VALUE IF NOT EXISTS 'QUEUED';
-ALTER TYPE "NotificationStatus" ADD VALUE IF NOT EXISTS 'ATTEMPTED';
-ALTER TYPE "NotificationStatus" ADD VALUE IF NOT EXISTS 'UNKNOWN';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'NotificationStatus') THEN
+        CREATE TYPE "NotificationStatus" AS ENUM ('PENDING', 'SENT', 'DELIVERED', 'FAILED', 'QUEUED', 'ATTEMPTED', 'UNKNOWN');
+    ELSE
+        ALTER TYPE "NotificationStatus" ADD VALUE IF NOT EXISTS 'QUEUED';
+        ALTER TYPE "NotificationStatus" ADD VALUE IF NOT EXISTS 'ATTEMPTED';
+        ALTER TYPE "NotificationStatus" ADD VALUE IF NOT EXISTS 'UNKNOWN';
+    END IF;
+END $$;
 
 -- CreateTable EmergencyTripShare
 CREATE TABLE IF NOT EXISTS "EmergencyTripShare" (
@@ -65,7 +72,19 @@ CREATE INDEX IF NOT EXISTS "EmergencyTripShareAuditLog_shareId_idx" ON "Emergenc
 CREATE INDEX IF NOT EXISTS "EmergencyTripShareAuditLog_action_idx" ON "EmergencyTripShareAuditLog"("action");
 
 -- AddForeignKey
-ALTER TABLE "EmergencyTripShare" ADD CONSTRAINT "EmergencyTripShare_requestId_fkey" FOREIGN KEY ("requestId") REFERENCES "EmergencyRequest"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-ALTER TABLE "EmergencyTripShare" ADD CONSTRAINT "EmergencyTripShare_patientId_fkey" FOREIGN KEY ("patientId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
-ALTER TABLE "EmergencyTripShare" ADD CONSTRAINT "EmergencyTripShare_contactId_fkey" FOREIGN KEY ("contactId") REFERENCES "EmergencyContact"("id") ON DELETE SET NULL ON UPDATE CASCADE;
-ALTER TABLE "EmergencyTripShareAuditLog" ADD CONSTRAINT "EmergencyTripShareAuditLog_shareId_fkey" FOREIGN KEY ("shareId") REFERENCES "EmergencyTripShare"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'EmergencyTripShare_requestId_fkey') THEN
+        ALTER TABLE "EmergencyTripShare" ADD CONSTRAINT "EmergencyTripShare_requestId_fkey" FOREIGN KEY ("requestId") REFERENCES "EmergencyRequest"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'EmergencyTripShare_patientId_fkey') THEN
+        ALTER TABLE "EmergencyTripShare" ADD CONSTRAINT "EmergencyTripShare_patientId_fkey" FOREIGN KEY ("patientId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'EmergencyContact')
+       AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'EmergencyTripShare_contactId_fkey') THEN
+        ALTER TABLE "EmergencyTripShare" ADD CONSTRAINT "EmergencyTripShare_contactId_fkey" FOREIGN KEY ("contactId") REFERENCES "EmergencyContact"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'EmergencyTripShareAuditLog_shareId_fkey') THEN
+        ALTER TABLE "EmergencyTripShareAuditLog" ADD CONSTRAINT "EmergencyTripShareAuditLog_shareId_fkey" FOREIGN KEY ("shareId") REFERENCES "EmergencyTripShare"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+    END IF;
+END $$;

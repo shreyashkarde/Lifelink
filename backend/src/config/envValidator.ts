@@ -48,7 +48,7 @@ export function validateEnvironment(): ValidatedConfig {
   const errors: string[] = [];
 
   // 1. Port Configuration
-  const port = parseInt(process.env.PORT || '5000', 10);
+  const port = parseInt(process.env.PORT || '5001', 10);
   if (isNaN(port) || port < 1 || port > 65535) {
     errors.push(`Invalid PORT: "${process.env.PORT}". Must be an integer between 1 and 65535.`);
   }
@@ -99,11 +99,16 @@ export function validateEnvironment(): ValidatedConfig {
     }
   }
 
-  // 5. Database URL
+  // 5. Database URL and persistence mode
   const databaseUrl = process.env.DATABASE_URL || '';
-  if (isProd) {
+  const useInMemoryDb = process.env.USE_IN_MEMORY_DB === 'true';
+  const requirePersistentDb = isProd || process.env.REQUIRE_PERSISTENT_DB === 'true';
+  if (requirePersistentDb) {
+    if (useInMemoryDb) {
+      errors.push('FATAL: USE_IN_MEMORY_DB=true is not permitted when persistent PostgreSQL is required. Configure PostgreSQL via DATABASE_URL.');
+    }
     if (!databaseUrl) {
-      errors.push('FATAL: DATABASE_URL is required in production.');
+      errors.push('FATAL: DATABASE_URL is required in production or persistent database mode.');
     } else if (!databaseUrl.startsWith('postgresql://') && !databaseUrl.startsWith('postgres://')) {
       errors.push('FATAL: DATABASE_URL must be a valid PostgreSQL connection string starting with postgresql:// or postgres://');
     }
@@ -184,9 +189,20 @@ function printSafeConfigSummary(config: ValidatedConfig) {
     }
   };
 
+  const isProdMode = config.nodeEnv === 'production';
+  const useInMemory = !isProdMode && (process.env.USE_IN_MEMORY_DB === 'true' || !config.databaseUrl);
   console.log('[LifeLink Config] Environment:', config.nodeEnv);
   console.log('[LifeLink Config] Port:', config.port);
-  console.log('[LifeLink Config] Database:', maskDbUrl(config.databaseUrl));
+  console.log(
+    '[LifeLink Config] Database Mode:',
+    useInMemory
+      ? 'IN-MEMORY DEV/DEMO SANDBOX (non-shared, single-node)'
+      : 'PERSISTENT POSTGRESQL (shared multi-device)'
+  );
+  console.log(
+    '[LifeLink Config] Database:',
+    useInMemory ? 'In-Memory Dev Store (PostgreSQL bypassed)' : maskDbUrl(config.databaseUrl)
+  );
   console.log('[LifeLink Config] Allowed CORS Origins:', config.corsOrigins.join(', '));
   console.log('[LifeLink Config] JWT Access Secret:', maskSecret(config.jwtSecret));
   console.log('[LifeLink Config] JWT Refresh Secret:', maskSecret(config.jwtRefreshSecret));

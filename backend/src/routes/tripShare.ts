@@ -555,9 +555,6 @@ const handleTrackTrip = async (req: Request, res: Response) => {
   }
 };
 
-router.get('/track/:token', handleTrackTrip);
-router.get('/:token', handleTrackTrip);
-
 /**
  * GET /api/v1/trip-share/audit-logs
  * Patient inspects permission changes and access log history.
@@ -592,5 +589,8 @@ router.get('/audit-logs', authenticate, async (req: AuthRequest, res: Response) 
     return res.status(500).json({ message: error.message || 'Failed to fetch trip share audit logs' });
   }
 });
+
+router.get('/track/:token', handleTrackTrip);
+router.get('/:token', handleTrackTrip);
 
 export default router;

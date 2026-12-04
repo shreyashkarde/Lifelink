@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ShieldAlert,
   CalendarCheck,
@@ -8,23 +8,37 @@ import {
   Sparkles,
   MessageCircle,
   Mic,
-  Star,
   MapPin,
-  Clock,
   Phone,
-  CheckCircle2,
   Navigation,
-  Activity,
-  HeartPulse,
+  Search,
+  AlertTriangle,
+  RefreshCw,
+  Truck,
+  ShieldCheck,
+  Loader2,
+  LocateFixed,
 } from 'lucide-react';
 import { LeafletMap } from '../LeafletMap';
+import { calculateHaversineDistanceKm } from '../../utils/routingAdapter';
+import { isValidCoordinate } from '../../services/locationService';
 
 interface HomeOverviewProps {
   userName: string;
   onNavigateTab: (tab: any) => void;
   onOpenNani: (initialPrompt?: string) => void;
-  userLat?: number;
-  userLng?: number;
+  userLat?: number | null;
+  userLng?: number | null;
+  gpsAccuracy?: number | null;
+  geoPermission?: 'PROMPT' | 'GRANTED' | 'DENIED' | 'UNAVAILABLE';
+  locLoading?: boolean;
+  locError?: string | null;
+  loadingHospitals?: boolean;
+  hospitalsError?: string | null;
+  onRequestLocation?: () => void;
+  onRetryHospitals?: () => void;
+  onQuickSearchNavigate?: (type: 'hospital' | 'doctor' | 'ambulance', query: string) => void;
+  apiFetch?: (path: string, options?: any) => Promise<any>;
   hospitals?: any[];
   ambulances?: any[];
   ambulanceProviders?: any[];
@@ -34,14 +48,71 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
   userName,
   onNavigateTab,
   onOpenNani,
-  userLat = 21.1458,
-  userLng = 79.0882,
+  userLat,
+  userLng,
+  gpsAccuracy = null,
+  geoPermission = 'PROMPT',
+  locLoading = false,
+  locError = null,
+  loadingHospitals = false,
+  hospitalsError = null,
+  onRequestLocation,
+  onRetryHospitals,
+  onQuickSearchNavigate,
+  apiFetch,
   hospitals = [],
   ambulances = [],
   ambulanceProviders = [],
 }) => {
   const [hospitalCategory, setHospitalCategory] = useState<'ALL' | 'MULTI' | 'GOVT' | 'PRIVATE' | 'EMERGENCY'>('ALL');
   const [selectedHospitalId, setSelectedHospitalId] = useState<string | null>(null);
+  const [homeQuery, setHomeQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<{ hospitals: any[]; doctors: any[] }>({
+    hospitals: [],
+    doctors: [],
+  });
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [showSearchDropdown, setShowSearchDropdown] = useState(false);
+
+  // Unified search for hospitals, doctors, and healthcare services
+  useEffect(() => {
+    const trimmed = homeQuery.trim();
+    if (!apiFetch || trimmed.length < 2) {
+      setSearchResults({ hospitals: [], doctors: [] });
+      setSearchError(null);
+      setSearchLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setSearchLoading(true);
+      setSearchError(null);
+      try {
+        const res = await apiFetch(`/directory/search?q=${encodeURIComponent(trimmed)}&limit=6`);
+        if (!cancelled) {
+          setSearchResults({
+            hospitals: Array.isArray(res?.hospitals) ? res.hospitals : [],
+            doctors: Array.isArray(res?.doctors) ? res.doctors : [],
+          });
+          setShowSearchDropdown(true);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setSearchError(err?.message || 'Unable to search healthcare directory.');
+          setShowSearchDropdown(true);
+        }
+      } finally {
+        if (!cancelled) setSearchLoading(false);
+      }
+    }, 260);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [homeQuery, apiFetch]);
 
   // Time-based greeting
   const getGreeting = () => {
@@ -51,88 +122,78 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
     return 'Good Evening';
   };
 
-  // Curated prominent Nagpur hospitals with verified real coordinates
-  const referenceHospitals = [
-    {
-      id: 'fac-alexis-max-nagpur',
-      name: 'Max Super Speciality Hospital',
-      locality: 'Mankapur, Koradi Road, Nagpur',
-      rating: 4.3,
-      reviewCount: '1.2k',
-      distance: '2.1 km',
-      category: 'Private',
-      tags: ['24/7 Emergency', 'ICU', 'Cardiac'],
-      image: '/max_hospital.png',
-      phone: '+91 712 666 0000',
-      lat: 21.1965,
-      lng: 79.0805,
-      isLifeLinkPartner: true,
-      availableBeds: 18,
-      totalBeds: 45,
-    },
-    {
-      id: 'fac-iggmc-mayo-nagpur',
-      name: 'Indira Gandhi Govt Medical College (Mayo)',
-      locality: 'Mayo Hospital, Nagpur',
-      rating: 4.1,
-      reviewCount: '892',
-      distance: '3.8 km',
-      category: 'Government',
-      tags: ['Government', 'Trauma', '24/7 Emergency'],
-      image: '/wockhardt_hospital.png',
-      phone: '+91 712 272 5274',
-      lat: 21.1534,
-      lng: 79.0984,
-      isLifeLinkPartner: true,
-      availableBeds: 24,
-      totalBeds: 60,
-    },
-    {
-      id: 'fac-wockhardt-nagpur',
-      name: 'Wockhardt Hospitals Nagpur',
-      locality: 'Central Avenue, Nagpur',
-      rating: 4.2,
-      reviewCount: '745',
-      distance: '4.2 km',
-      category: 'Private',
-      tags: ['Cardiac', 'Oncology', 'ICU'],
-      image: '/wockhardt_hospital.png',
-      phone: '+91 712 662 4444',
-      lat: 21.1298,
-      lng: 79.0763,
-      isLifeLinkPartner: true,
-      availableBeds: 12,
-      totalBeds: 35,
-    },
-    {
-      id: 'fac-kingsway-hospitals-nagpur',
-      name: 'KIMS-Kingsway Hospitals',
-      locality: 'Sadar / Mohan Nagar, Nagpur',
-      rating: 4.0,
-      reviewCount: '612',
-      distance: '4.6 km',
-      category: 'Private',
-      tags: ['Multi-speciality', 'Trauma', 'ICU'],
-      image: '/max_hospital.png',
-      phone: '+91 712 669 9999',
-      lat: 21.1542,
-      lng: 79.0858,
-      isLifeLinkPartner: true,
-      availableBeds: 15,
-      totalBeds: 40,
-    },
-  ];
+  // Compute real Haversine distance using actual coordinates and filter real API records
+  const enrichedHospitals = useMemo(() => {
+    const hasUserLocation = isValidCoordinate(userLat, userLng);
+    return (hospitals || [])
+      .map((h: any) => {
+        const hasValidCoords = typeof h.lat === 'number' && typeof h.lng === 'number' && isValidCoordinate(h.lat, h.lng);
+        const computedDistKm = hasUserLocation && hasValidCoords
+          ? Number(calculateHaversineDistanceKm(userLat!, userLng!, h.lat, h.lng).toFixed(1))
+          : null;
+        return {
+          ...h,
+          computedDistKm:
+            typeof h.distanceKm === 'number' && geoPermission === 'GRANTED'
+              ? Number(h.distanceKm.toFixed(1))
+              : computedDistKm,
+        };
+      })
+      .sort((a: any, b: any) => {
+        if (a.computedDistKm !== null && b.computedDistKm !== null) {
+          return a.computedDistKm - b.computedDistKm;
+        }
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      });
+  }, [hospitals, userLat, userLng, geoPermission]);
 
-  // Merge real hospitals if available
-  const displayHospitals = hospitals && hospitals.length > 0 ? hospitals.slice(0, 4) : referenceHospitals;
+  const filteredHospitals = useMemo(() => {
+    return enrichedHospitals
+      .filter((h: any) => {
+        if (hospitalCategory === 'ALL') return true;
+        if (hospitalCategory === 'MULTI') {
+          const catStr = `${h.facilityType || ''} ${h.category || ''} ${(h.specialties || []).join(' ')}`.toLowerCase();
+          return catStr.includes('multi') || catStr.includes('super') || catStr.includes('tertiary');
+        }
+        if (hospitalCategory === 'GOVT') {
+          return String(h.ownership || h.category || '').toUpperCase().includes('GOVERNMENT');
+        }
+        if (hospitalCategory === 'PRIVATE') {
+          return String(h.ownership || h.category || '').toUpperCase().includes('PRIVATE');
+        }
+        if (hospitalCategory === 'EMERGENCY') {
+          return (
+            Boolean(h.emergencyServices) ||
+            Boolean(h.ambulanceAvailable) ||
+            Boolean(h.tags?.includes('24/7 Emergency')) ||
+            Boolean(h.advertisedServiceTypes?.includes('EMERGENCY_ER'))
+          );
+        }
+        return true;
+      })
+      .slice(0, 6);
+  }, [enrichedHospitals, hospitalCategory]);
 
-  const filteredHospitals = displayHospitals.filter((h: any) => {
-    if (hospitalCategory === 'ALL') return true;
-    if (hospitalCategory === 'GOVT') return h.ownership === 'GOVERNMENT' || h.category === 'Government';
-    if (hospitalCategory === 'PRIVATE') return h.ownership === 'PRIVATE' || h.category === 'Private';
-    if (hospitalCategory === 'EMERGENCY') return h.tags?.includes('24/7 Emergency') || h.advertisedServiceTypes?.includes('EMERGENCY_ER');
-    return true;
-  });
+  const enrichedProviders = useMemo(() => {
+    const hasUserLocation = isValidCoordinate(userLat, userLng);
+    return (ambulanceProviders || [])
+      .map((p: any) => {
+        const hasValidCoords = typeof p.lat === 'number' && typeof p.lng === 'number' && isValidCoordinate(p.lat, p.lng);
+        const dist = hasUserLocation && hasValidCoords
+          ? Number(calculateHaversineDistanceKm(userLat!, userLng!, p.lat, p.lng).toFixed(1))
+          : null;
+        return { ...p, computedDistKm: dist };
+      })
+      .sort((a: any, b: any) => {
+        if (a.computedDistKm !== null && b.computedDistKm !== null) {
+          return a.computedDistKm - b.computedDistKm;
+        }
+        return String(a.name || '').localeCompare(String(b.name || ''));
+      })
+      .slice(0, 4);
+  }, [ambulanceProviders, userLat, userLng]);
+
+  const displayHospitals = enrichedHospitals.slice(0, 20);
 
   return (
     <div className="space-y-6 animate-in fade-in duration-300">
@@ -155,17 +216,214 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
               {getGreeting()}, <span className="text-teal-600 dark:text-teal-400">{userName || 'Patient'}</span>
             </h1>
             <p className="mt-2 text-base sm:text-lg font-medium text-slate-600 dark:text-slate-400">
-              Your health, our priority.
+              Your health, our priority. Verified care across Nagpur district.
             </p>
 
-            <div className="mt-6 flex flex-wrap items-center gap-3">
+            {/* Real Location Status Banner */}
+            <div className="mt-4">
+              {locLoading ? (
+                <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-800 text-xs font-semibold text-teal-700 dark:text-teal-300">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Detecting your live GPS coordinates...</span>
+                </div>
+              ) : geoPermission === 'DENIED' || locError ? (
+                <div className="p-3 rounded-2xl bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/80 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-bold">Location access unavailable — showing Nagpur center reference</p>
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300/90">
+                        {locError || 'Enable browser GPS permission for exact door-to-hospital distance.'}
+                      </p>
+                    </div>
+                  </div>
+                  {onRequestLocation && (
+                    <button
+                      type="button"
+                      onClick={onRequestLocation}
+                      className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                    >
+                      <LocateFixed className="w-3.5 h-3.5" />
+                      <span>Enable GPS</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100/80 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300">
+                  <MapPin className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                  <span className="font-semibold">
+                    {isValidCoordinate(userLat, userLng)
+                      ? geoPermission === 'GRANTED'
+                        ? `Live GPS: ${userLat!.toFixed(4)}, ${userLng!.toFixed(4)}${gpsAccuracy ? ` (±${gpsAccuracy}m)` : ''}`
+                        : `Manual Pin: ${userLat!.toFixed(4)}, ${userLng!.toFixed(4)}`
+                      : 'Location Not Set — GPS or manual selection needed'}
+                  </span>
+                  {onRequestLocation && (
+                    <button
+                      type="button"
+                      onClick={onRequestLocation}
+                      className="ml-1 text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+                    >
+                      {geoPermission === 'GRANTED' ? 'Refresh GPS' : 'Locate Me'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Unified Real Search: Hospitals, Doctors & Ambulance Services */}
+            <div className="mt-4 relative">
+              <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 shadow-sm focus-within:ring-2 focus-within:ring-teal-500/40 focus-within:border-teal-500">
+                <Search className="w-4 h-4 text-slate-400 shrink-0" />
+                <input
+                  type="text"
+                  value={homeQuery}
+                  onFocus={() => homeQuery.trim().length >= 2 && setShowSearchDropdown(true)}
+                  onChange={(e) => {
+                    setHomeQuery(e.target.value);
+                    if (e.target.value.trim().length < 2) setShowSearchDropdown(false);
+                  }}
+                  placeholder="Search hospitals, doctors, specialties, localities, or ambulance..."
+                  aria-label="Search hospitals, doctors, specialties, or ambulance"
+                  className="w-full bg-transparent text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+                />
+                {searchLoading && <Loader2 className="w-4 h-4 animate-spin text-teal-600 shrink-0" />}
+                {homeQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHomeQuery('');
+                      setShowSearchDropdown(false);
+                    }}
+                    className="text-[11px] font-bold text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {showSearchDropdown && homeQuery.trim().length >= 2 && (
+                <div className="mt-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-3 space-y-3 z-30 relative">
+                  {searchError ? (
+                    <p className="text-xs text-rose-600 dark:text-rose-400 font-medium">{searchError}</p>
+                  ) : searchResults.hospitals.length === 0 && searchResults.doctors.length === 0 && !searchLoading ? (
+                    <div className="text-center py-3">
+                      <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        No hospitals or doctors matched “{homeQuery.trim()}”.
+                      </p>
+                      <div className="mt-2 flex items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowSearchDropdown(false);
+                            onQuickSearchNavigate?.('hospital', homeQuery.trim());
+                          }}
+                          className="text-[11px] font-bold text-teal-600 hover:underline cursor-pointer"
+                        >
+                          Search full Nagpur directory
+                        </button>
+                        <span className="text-slate-300">•</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowSearchDropdown(false);
+                            onNavigateTab('SOS');
+                          }}
+                          className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                        >
+                          Book Ambulance
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {searchResults.hospitals.length > 0 && (
+                        <div>
+                          <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
+                            Hospitals & Clinics ({searchResults.hospitals.length})
+                          </p>
+                          <div className="space-y-1">
+                            {searchResults.hospitals.slice(0, 4).map((item: any) => (
+                              <button
+                                key={item.id}
+                                type="button"
+                                onClick={() => {
+                                  setShowSearchDropdown(false);
+                                  onQuickSearchNavigate
+                                    ? onQuickSearchNavigate('hospital', item.name)
+                                    : onNavigateTab('DIRECTORY');
+                                }}
+                                className="w-full text-left px-2.5 py-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                                    {item.name}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {item.locality || item.address || 'Nagpur'}
+                                  </p>
+                                </div>
+                                <span className="text-[10px] font-bold text-teal-600 shrink-0">View</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {searchResults.doctors.length > 0 && (
+                        <div>
+                          <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
+                            Verified Doctors ({searchResults.doctors.length})
+                          </p>
+                          <div className="space-y-1">
+                            {searchResults.doctors.slice(0, 4).map((doc: any) => (
+                              <button
+                                key={doc.id}
+                                type="button"
+                                onClick={() => {
+                                  setShowSearchDropdown(false);
+                                  onQuickSearchNavigate
+                                    ? onQuickSearchNavigate('doctor', doc.name)
+                                    : onNavigateTab('APPOINTMENTS');
+                                }}
+                                className="w-full text-left px-2.5 py-2 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                              >
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                                    {doc.name}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500 truncate">
+                                    {doc.specialization || 'Specialist'} {doc.hospital?.name ? `• ${doc.hospital.name}` : ''}
+                                  </p>
+                                </div>
+                                <span className="text-[10px] font-bold text-blue-600 shrink-0">Doctor Profile</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="mt-5 flex flex-wrap items-center gap-3">
               <button
                 type="button"
                 onClick={() => onNavigateTab('SOS')}
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs uppercase tracking-wider shadow-md shadow-teal-600/20 active:scale-[0.99] transition-all cursor-pointer"
               >
-                <span>Faster care, Healthier tomorrows.</span>
+                <span>SOS & Ambulance Booking</span>
                 <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('DIRECTORY')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-700 dark:text-slate-200 font-bold text-xs transition-all cursor-pointer"
+              >
+                <Building2 className="w-3.5 h-3.5 text-teal-600" />
+                <span>Explore Nagpur Directory</span>
               </button>
             </div>
           </div>
@@ -361,8 +619,46 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
 
           {/* Hospital Cards Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            {filteredHospitals.map((h: any) => {
+            {loadingHospitals ? (
+              <div className="col-span-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 flex flex-col items-center justify-center text-center">
+                <Loader2 className="w-6 h-6 animate-spin text-teal-600 mb-2" />
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Loading nearby Nagpur hospitals...
+                </p>
+              </div>
+            ) : hospitalsError ? (
+              <div className="col-span-full rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/40 p-6 text-center space-y-2">
+                <p className="text-sm font-bold text-rose-700 dark:text-rose-300">
+                  Unable to load nearby hospitals
+                </p>
+                <p className="text-xs text-rose-600 dark:text-rose-400">{hospitalsError}</p>
+                {onRetryHospitals && (
+                  <button
+                    type="button"
+                    onClick={onRetryHospitals}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry</span>
+                  </button>
+                )}
+              </div>
+            ) : filteredHospitals.length === 0 ? (
+              <div className="col-span-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-8 text-center">
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  No matching hospitals available right now
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Adjust your category filter or open Find Hospitals to browse verified facilities.
+                </p>
+              </div>
+            ) : (
+            filteredHospitals.map((h: any) => {
               const isSelected = selectedHospitalId === h.id;
+              const distanceLabel =
+                h.computedDistKm !== null && h.computedDistKm !== undefined
+                  ? `${h.computedDistKm} km away`
+                  : 'Detect location for distance';
               return (
                 <div
                   key={h.id}
@@ -378,23 +674,23 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
                       <h3 className="font-extrabold text-sm text-slate-900 dark:text-slate-100 line-clamp-1 group-hover:text-teal-600 transition-colors">
                         {h.name}
                       </h3>
-                      <span className="text-xs font-bold text-teal-600 dark:text-teal-400 whitespace-nowrap font-mono">
-                        {h.distance || (h.distanceKm ? `${h.distanceKm} km` : '2.1 km')}
+                      <span className="text-[11px] font-bold text-teal-600 dark:text-teal-400 whitespace-nowrap font-mono">
+                        {distanceLabel}
                       </span>
                     </div>
 
                     <div className="flex items-center gap-2 text-xs text-slate-500 mb-2">
-                      <span className="flex items-center gap-1 font-bold text-amber-500">
-                        <Star className="w-3.5 h-3.5 fill-amber-500" />
-                        <span>{h.rating || 4.2}</span>
+                      <span className="inline-flex items-center gap-1 font-semibold text-slate-600 dark:text-slate-300">
+                        <ShieldCheck className="w-3.5 h-3.5 text-teal-600" />
+                        <span>{h.ownership || h.category || 'Verified'}</span>
                       </span>
                       <span>•</span>
                       <span className="truncate">{h.locality || h.address}</span>
                     </div>
 
-                    {/* Tags */}
+                    {/* Real specialties / tags */}
                     <div className="flex flex-wrap gap-1.5 mb-3">
-                      {(h.tags || (h.specialties ? h.specialties.slice(0, 3) : ['24/7 Emergency', 'ICU'])).map(
+                      {(h.tags || (Array.isArray(h.specialties) ? h.specialties.slice(0, 3) : [])).map(
                         (tag: string, tidx: number) => (
                           <span
                             key={tidx}
@@ -412,17 +708,21 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onNavigateTab('APPOINTMENTS');
+                        onQuickSearchNavigate
+                          ? onQuickSearchNavigate('doctor', h.name)
+                          : onNavigateTab('APPOINTMENTS');
                       }}
                       className="flex-1 py-1.5 rounded-lg bg-teal-50 dark:bg-teal-950/50 hover:bg-teal-100 text-teal-700 dark:text-teal-300 font-bold text-xs transition-colors cursor-pointer text-center"
                     >
-                      Book Doctor
+                      Doctors
                     </button>
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onNavigateTab('DIRECTORY');
+                        onQuickSearchNavigate
+                          ? onQuickSearchNavigate('hospital', h.name)
+                          : onNavigateTab('DIRECTORY');
                       }}
                       className="py-1.5 px-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 text-slate-700 dark:text-slate-300 font-semibold text-xs transition-colors cursor-pointer"
                     >
@@ -431,67 +731,136 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({
                   </div>
                 </div>
               );
-            })}
+            })
+            )}
           </div>
         </div>
 
-        {/* Right: Live Emergency Network Map Preview (5 cols) */}
-        <div className="lg:col-span-5 p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xl shadow-slate-950/5 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <div className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                <h3 className="font-extrabold text-sm text-slate-900 dark:text-slate-100">
-                  Live Emergency Network
-                </h3>
+        {/* Right: Live Emergency Network Map Preview & Verified Ambulance Providers (5 cols) */}
+        <div className="lg:col-span-5 space-y-4">
+          <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-xl shadow-slate-950/5 flex flex-col justify-between">
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <div className="flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                  <h3 className="font-extrabold text-sm text-slate-900 dark:text-slate-100">
+                    Live Emergency Network
+                  </h3>
+                </div>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950 text-teal-700 dark:text-teal-300 font-mono">
+                  {geoPermission === 'GRANTED' && isValidCoordinate(userLat, userLng)
+                    ? 'Live GPS'
+                    : isValidCoordinate(userLat, userLng)
+                    ? 'Manual Location'
+                    : 'Location Pending'}
+                </span>
               </div>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-teal-50 dark:bg-teal-950 text-teal-700 dark:text-teal-300 font-mono">
-                Nagpur Center
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
-              Real-time geospatial grid and ambulance readiness telemetry.
-            </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
+                Interactive Leaflet + OpenStreetMap view of Nagpur facilities and registered operators.
+              </p>
 
-            {/* Real Telemetry stats pills */}
-            <div className="flex flex-wrap items-center gap-2 mb-3">
-              {ambulances && ambulances.length > 0 ? (
-                <span className="px-2.5 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200/60 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                  <span>🚑 {ambulances.length} Active Unit{ambulances.length === 1 ? '' : 's'} Online</span>
-                </span>
-              ) : (
+              {/* Real Telemetry stats pills */}
+              <div className="flex flex-wrap items-center gap-2 mb-3">
+                {ambulances && ambulances.length > 0 ? (
+                  <span className="px-2.5 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200/60 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                    <span>{ambulances.length} Live Fleet Unit{ambulances.length === 1 ? '' : 's'} Online</span>
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Live Fleet Feed: Standby
+                  </span>
+                )}
                 <span className="px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                  🚑 Live Ambulance Feed: Standby
+                  {enrichedProviders.length} Verified Provider{enrichedProviders.length === 1 ? '' : 's'} Nearby
                 </span>
-              )}
-              <span className="px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                ⏱ ETA Calculated on SOS
-              </span>
+              </div>
+
+              {/* Leaflet Map Widget with OpenStreetMap Standard */}
+              <div className="h-60 sm:h-64 rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 relative shadow-inner">
+                <LeafletMap
+                  center={isValidCoordinate(userLat, userLng) ? [userLat!, userLng!] : undefined}
+                  zoom={12}
+                  patientLoc={isValidCoordinate(userLat, userLng) ? [userLat!, userLng!] : null}
+                  hospitals={displayHospitals}
+                  ambulances={ambulances}
+                  ambulanceProviders={ambulanceProviders}
+                  selectedHospitalId={selectedHospitalId || undefined}
+                  onSelectHospital={(id) => setSelectedHospitalId(id)}
+                />
+              </div>
             </div>
 
-            {/* Leaflet Map Widget with OpenStreetMap Standard */}
-            <div className="h-64 sm:h-72 rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 relative shadow-inner">
-              <LeafletMap
-                center={[userLat, userLng]}
-                zoom={12}
-                hospitals={hospitals && hospitals.length > 0 ? hospitals : displayHospitals}
-                ambulances={ambulances}
-                ambulanceProviders={ambulanceProviders}
-                selectedHospitalId={selectedHospitalId || undefined}
-                onSelectHospital={(id) => setSelectedHospitalId(id)}
-              />
-            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('SOS')}
+              className="mt-4 w-full h-10 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs uppercase tracking-wider transition-all shadow-md shadow-teal-600/20 active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Navigation className="w-3.5 h-3.5" />
+              <span>Book Ambulance / Emergency SOS</span>
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => onNavigateTab('SOS')}
-            className="mt-4 w-full h-10 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs uppercase tracking-wider transition-all shadow-md shadow-teal-600/20 active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <span>View Full Live Network Map</span>
-            <ArrowRight className="w-4 h-4" />
-          </button>
+          {/* Verified Ambulance Providers */}
+          <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Truck className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-900 dark:text-slate-100">
+                  Verified Ambulance Providers
+                </h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('SOS')}
+                className="text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline cursor-pointer"
+              >
+                Dispatch All
+              </button>
+            </div>
+
+            {enrichedProviders.length === 0 ? (
+              <p className="text-xs text-slate-500 py-2">
+                {loadingHospitals ? 'Loading verified ambulance operators...' : 'No ambulance providers returned for this area yet.'}
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {enrichedProviders.map((prov: any) => (
+                  <div
+                    key={prov.id}
+                    className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                        {prov.name}
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        {prov.locality || prov.address || 'Nagpur'}
+                        {prov.computedDistKm !== null ? ` • ${prov.computedDistKm} km` : ''}
+                      </p>
+                    </div>
+                    {prov.phone || prov.contactNumber ? (
+                      <a
+                        href={`tel:${prov.phone || prov.contactNumber}`}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
+                      >
+                        <Phone className="w-3 h-3" />
+                        <span>Call</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateTab('SOS')}
+                        className="px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Request
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

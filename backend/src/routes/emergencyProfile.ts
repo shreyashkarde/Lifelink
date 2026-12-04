@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { Role, DataProvenance, EmergencyAccessType } from '@prisma/client';
 import { authenticate, AuthRequest, authorize } from '../middleware/auth';
 import prisma from '../db';
+import { dispatchNotification } from '../services/notificationService';
 
 const router = Router();
 
@@ -116,6 +117,8 @@ router.put('/', authenticate, async (req: AuthRequest, res: Response) => {
     currentMedications,
     organDonorStatus,
     preferredHospital,
+    emergencyContactName,
+    emergencyContactPhone,
     medicalNotes,
     customAlertMessage,
     consentEmergencySharing = true,
@@ -189,6 +192,18 @@ router.put('/', authenticate, async (req: AuthRequest, res: Response) => {
         medicationsProvenance: medicationsProv,
         organDonorStatus: organDonorStatus || existing?.organDonorStatus || 'NOT_SPECIFIED',
         preferredHospital: preferredHospital !== undefined ? preferredHospital : existing?.preferredHospital,
+        emergencyContactName:
+          emergencyContactName !== undefined
+            ? emergencyContactName
+              ? String(emergencyContactName).trim()
+              : null
+            : existing?.emergencyContactName,
+        emergencyContactPhone:
+          emergencyContactPhone !== undefined
+            ? emergencyContactPhone
+              ? String(emergencyContactPhone).trim()
+              : null
+            : existing?.emergencyContactPhone,
         medicalNotes: medicalNotes !== undefined ? (medicalNotes ? String(medicalNotes).trim() : null) : existing?.medicalNotes,
         customAlertMessage:
           customAlertMessage !== undefined
@@ -212,6 +227,8 @@ router.put('/', authenticate, async (req: AuthRequest, res: Response) => {
         medicationsProvenance: medicationsProv,
         organDonorStatus: organDonorStatus || 'NOT_SPECIFIED',
         preferredHospital: preferredHospital || null,
+        emergencyContactName: emergencyContactName ? String(emergencyContactName).trim() : null,
+        emergencyContactPhone: emergencyContactPhone ? String(emergencyContactPhone).trim() : null,
         medicalNotes: medicalNotes ? String(medicalNotes).trim() : null,
         customAlertMessage: customAlertMessage ? String(customAlertMessage).trim() : null,
         consentEmergencySharing: Boolean(consentEmergencySharing),
@@ -365,6 +382,45 @@ router.get('/access-logs', authenticate, async (req: AuthRequest, res: Response)
     });
   } catch (error: any) {
     return res.status(500).json({ message: error.message || 'Failed to fetch access logs' });
+  }
+});
+
+/**
+ * GET /api/v1/emergency-profile/doctor-access-logs
+ * Patient reviews immutable audit trail of doctors who inspected their clinical chart.
+ */
+router.get('/doctor-access-logs', authenticate, async (req: AuthRequest, res: Response) => {
+  if (!req.user) {
+    return res.status(401).json({ message: 'Unauthorized' });
+  }
+
+  try {
+    const logs = await prisma.medicalRecordAccessAuditLog.findMany({
+      where: { patientId: req.user.id },
+    });
+
+    const enrichedLogs = await Promise.all(
+      logs.map(async (log: any) => {
+        const doc = await prisma.doctor.findUnique({
+          where: { id: log.doctorId },
+          select: { id: true, name: true, specialization: true, hospitalId: true },
+        });
+        return {
+          ...log,
+          doctor: doc || { name: 'Practitioner', specialization: 'General Medicine' },
+        };
+      })
+    );
+
+    return res.json({
+      success: true,
+      status: 'success',
+      count: enrichedLogs.length,
+      logs: enrichedLogs,
+      dpdpNotice: 'In accordance with DPDP Act 2023, you have the statutory right to view all healthcare practitioner access events to your health profile.',
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message || 'Failed to fetch doctor access logs' });
   }
 });
 
@@ -555,6 +611,25 @@ router.post('/break-glass', authenticate, async (req: AuthRequest, res: Response
       },
     });
 
+    await dispatchNotification({
+      recipientId: patientUser.id,
+      recipientRole: Role.PATIENT,
+      title: 'Emergency Medical ID Accessed',
+      message: `${req.user.name} (${org}) accessed your Emergency Medical ID under break-glass authorization.`,
+      type: 'MEDICAL_ID_ACCESSED',
+      priority: 'HIGH',
+      eventSource: 'emergency_profile_scan',
+      entityType: 'EMERGENCY_PROFILE',
+      entityId: patientUser.id,
+      data: {
+        accessorId: req.user.id,
+        accessorName: req.user.name,
+        accessorRole: req.user.role,
+        organization: org,
+        accessType: 'BREAK_GLASS_QR',
+      },
+    }).catch(() => {});
+
     return res.status(200).json({
       status: 'BREAK_GLASS_AUTHORIZED',
       patientName: patientUser.name,
@@ -642,9 +717,19 @@ router.get('/dispatch/:requestId', authenticate, async (req: AuthRequest, res: R
       }
     }
     const isPatientSelf = request.patientId === req.user.id;
-    const isSuperAdmin = req.user.role === Role.SUPER_ADMIN || req.user.role === Role.OPERATOR_ADMIN;
+    const isSuperAdmin = req.user.role === Role.SUPER_ADMIN;
+    let isOperatorAdmin = false;
+    if (req.user.role === Role.OPERATOR_ADMIN && request.ambulanceId) {
+      const [operator, amb] = await Promise.all([
+        prisma.ambulanceOperator.findUnique({ where: { adminUserId: req.user.id } }),
+        prisma.ambulance.findUnique({ where: { id: request.ambulanceId } }),
+      ]);
+      if (operator && amb && amb.operatorId === operator.id) {
+        isOperatorAdmin = true;
+      }
+    }
 
-    if (!isAssignedDriver && !isHospitalAdmin && !isPatientSelf && !isSuperAdmin) {
+    if (!isAssignedDriver && !isHospitalAdmin && !isPatientSelf && !isSuperAdmin && !isOperatorAdmin) {
       return res.status(403).json({
         message: 'Forbidden: You are not assigned to this emergency request and do not have triage access.',
         code: 'UNAUTHORIZED_DISPATCH_ACCESS',
@@ -749,6 +834,56 @@ router.post(
 
       if (!existing) {
         return res.status(404).json({ message: 'Patient profile not found.' });
+      }
+
+      if (req.user!.role === Role.ADMIN_HOSPITAL) {
+        const adminHospital =
+          (await prisma.hospital.findUnique({ where: { adminUserId: req.user!.id } })) ||
+          (req.user!.hospitalId ? await prisma.hospital.findUnique({ where: { id: req.user!.hospitalId } }) : null);
+        if (!adminHospital) {
+          return res.status(403).json({
+            message: 'Forbidden: Hospital administrator account is not linked to a hospital.',
+            code: 'UNAUTHORIZED_HOSPITAL_ACCESS',
+          });
+        }
+        const [appt, emerg, bookings, queueItem] = await Promise.all([
+          prisma.appointment.findFirst({ where: { patientId, hospitalId: adminHospital.id } }),
+          prisma.emergencyRequest.findFirst({ where: { patientId, hospitalId: adminHospital.id } }),
+          prisma.hospitalBooking.findMany({ where: { patientId, hospitalId: adminHospital.id }, take: 1 }),
+          prisma.queueEntry.findFirst({ where: { patientId, hospitalId: adminHospital.id } }),
+        ]);
+        if (!appt && !emerg && bookings.length === 0 && !queueItem) {
+          return res.status(403).json({
+            message: 'Forbidden: Patient has no care, admission, or emergency relationship with your hospital.',
+            code: 'UNAUTHORIZED_CLINICAL_VERIFICATION',
+          });
+        }
+      } else if (req.user!.role === Role.DOCTOR) {
+        const doctor =
+          (req.user!.doctorId ? await prisma.doctor.findUnique({ where: { id: req.user!.doctorId } }) : null) ||
+          (await prisma.doctor.findFirst({ where: { userId: req.user!.id } }));
+        if (!doctor) {
+          return res.status(403).json({ message: 'Forbidden: Doctor profile not linked.' });
+        }
+        const approvedAffs = await prisma.hospitalDoctor.findMany({
+          where: { doctorId: doctor.id, affiliationStatus: 'APPROVED' },
+        });
+        const hospitalIds = Array.from(
+          new Set([doctor.hospitalId, ...approvedAffs.map((a: any) => a.hospitalId)].filter(Boolean))
+        ) as string[];
+        const [appt, consult, emerg] = await Promise.all([
+          prisma.appointment.findFirst({ where: { patientId, doctorId: doctor.id } }),
+          prisma.consultationRecord.findFirst({ where: { patientId, doctorId: doctor.id } }),
+          hospitalIds.length > 0
+            ? prisma.emergencyRequest.findFirst({ where: { patientId, hospitalId: { in: hospitalIds } } })
+            : null,
+        ]);
+        if (!appt && !consult && !emerg) {
+          return res.status(403).json({
+            message: 'Forbidden: Doctor has no authorized care relationship with this patient.',
+            code: 'UNAUTHORIZED_CLINICAL_VERIFICATION',
+          });
+        }
       }
 
       const updateData: any = {
