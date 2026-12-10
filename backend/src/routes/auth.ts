@@ -172,11 +172,17 @@ router.post('/register', rateLimiter(5, 60 * 1000), async (req, res) => {
   }
 
   try {
-    // 5. Unique email & phone check (recover/sign-in existing PATIENT if credentials match)
-    const existingUser = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-      include: USER_RELATIONS_INCLUDE,
-    });
+    // 5. Unique email & phone check in parallel (recover/sign-in existing PATIENT if credentials match)
+    const [existingUser, existingPhoneUser] = await Promise.all([
+      prisma.user.findUnique({
+        where: { email: normalizedEmail },
+        include: USER_RELATIONS_INCLUDE,
+      }),
+      normalizedPhone
+        ? prisma.user.findFirst({ where: { phone: normalizedPhone }, select: { id: true } })
+        : Promise.resolve(null),
+    ]);
+
     if (existingUser) {
       const canRecoverExisting =
         normalizeRole(String(existingUser.role)) === Role.PATIENT &&
@@ -187,6 +193,7 @@ router.post('/register', rateLimiter(5, 60 * 1000), async (req, res) => {
         bcrypt.compareSync(password, existingUser.passwordHash);
 
       if (canRecoverExisting) {
+        let activeUser = existingUser;
         if (!existingUser.patientProfile) {
           await prisma.patientProfile.upsert({
             where: { userId: existingUser.id },
@@ -202,13 +209,13 @@ router.post('/register', rateLimiter(5, 60 * 1000), async (req, res) => {
             },
             update: {},
           });
+          const recoveredUser = await prisma.user.findUnique({
+            where: { id: existingUser.id },
+            include: USER_RELATIONS_INCLUDE,
+          });
+          if (recoveredUser) activeUser = recoveredUser;
         }
 
-        const recoveredUser = await prisma.user.findUnique({
-          where: { id: existingUser.id },
-          include: USER_RELATIONS_INCLUDE,
-        });
-        const activeUser = recoveredUser || existingUser;
         const { accessToken, refreshToken } = generateTokens({
           id: activeUser.id,
           email: activeUser.email,
@@ -239,48 +246,35 @@ router.post('/register', rateLimiter(5, 60 * 1000), async (req, res) => {
         message: 'An account with this email address already exists. Please sign in with your password or email verification code.',
       });
     }
-    if (normalizedPhone) {
-      const existingPhoneUser = await prisma.user.findFirst({ where: { phone: normalizedPhone } });
-      if (existingPhoneUser) {
-        return res.status(400).json({ status: 'fail', message: 'An account with this phone number already exists.' });
-      }
+    if (existingPhoneUser) {
+      return res.status(400).json({ status: 'fail', message: 'An account with this phone number already exists.' });
     }
 
     // 6. Secure password hashing with bcrypt (cost factor 12)
     const salt = bcrypt.genSaltSync(12);
     const passwordHash = bcrypt.hashSync(password, salt);
 
-    // 7. Create user and patient profile atomically
-    const newUser = await prisma.$transaction(async (tx) => {
-      const created = await tx.user.create({
-        data: {
-          email: normalizedEmail,
-          passwordHash,
-          name: name.trim(),
-          phone: normalizedPhone,
-          isPhoneVerified: false, // Never claim verified without OTP verification
-          role: Role.PATIENT,
+    // 7. Create user and patient profile atomically in a single DB round-trip
+    const freshUser = await prisma.user.create({
+      data: {
+        email: normalizedEmail,
+        passwordHash,
+        name: name.trim(),
+        phone: normalizedPhone,
+        isPhoneVerified: false, // Never claim verified without OTP verification
+        role: Role.PATIENT,
+        patientProfile: {
+          create: {
+            bloodGroup: bloodGroup || 'UNKNOWN',
+            bloodGroupProvenance: bloodGroup && bloodGroup !== 'UNKNOWN' ? 'PATIENT_REPORTED' : 'UNKNOWN',
+            allergies: allergies || '',
+            allergiesProvenance: allergies ? 'PATIENT_REPORTED' : 'PATIENT_REPORTED',
+            emergencyContactName: emergencyContactName || 'Emergency Contact',
+            emergencyContactPhone: emergencyContactPhone || normalizedPhone || '',
+            medicalNotes: medicalNotes || '',
+          },
         },
-      });
-
-      await tx.patientProfile.create({
-        data: {
-          userId: created.id,
-          bloodGroup: bloodGroup || 'UNKNOWN',
-          bloodGroupProvenance: bloodGroup && bloodGroup !== 'UNKNOWN' ? 'PATIENT_REPORTED' : 'UNKNOWN',
-          allergies: allergies || '',
-          allergiesProvenance: allergies ? 'PATIENT_REPORTED' : 'PATIENT_REPORTED',
-          emergencyContactName: emergencyContactName || 'Emergency Contact',
-          emergencyContactPhone: emergencyContactPhone || normalizedPhone || '',
-          medicalNotes: medicalNotes || '',
-        },
-      });
-
-      return created;
-    });
-
-    const freshUser = await prisma.user.findUnique({
-      where: { id: newUser.id },
+      },
       include: { patientProfile: true },
     });
 

@@ -58,18 +58,25 @@ export async function logSecurityEvent(
     console.log(`[SECURITY AUDIT] ${timestamp} | Action: ${action} | User: ${userId || 'ANONYMOUS'} | Metadata:`, sanitized);
   }
 
-  // If a valid administrative user ID is associated, persist in ActivityLog if database is accessible
-  if (userId) {
-    try {
-      await prisma.activityLog?.create({
+  // If a valid administrative user ID is associated, persist in ActivityLog if database is accessible.
+  // Outside isolated test runs, avoid blocking auth/API responses on remote DB pooler latency.
+  if (userId && prisma.activityLog?.create) {
+    const writePromise = prisma.activityLog
+      .create({
         data: {
           adminId: userId,
           action: `SECURITY: ${action}`,
           metadata: sanitized,
         },
+      })
+      .catch(() => {
+        // Graceful fallback: Do not fail operation if database is unreachable
       });
-    } catch {
-      // Graceful fallback: Do not fail operation if database is unreachable
+
+    if (process.env.NODE_ENV === 'test') {
+      await writePromise;
+    } else {
+      void writePromise;
     }
   }
 }

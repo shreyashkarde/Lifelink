@@ -58,6 +58,7 @@ export const Register: React.FC = () => {
     emergencyContactPhone: '',
     medicalNotes: '',
     acceptedTerms: false,
+
   });
 
   const handleFieldChange = <K extends keyof SignUpFormValues>(
@@ -204,8 +205,40 @@ export const Register: React.FC = () => {
       );
     };
 
+    const registerViaBackendFallback = async (): Promise<void> => {
+      try {
+        const data = await apiFetch('/auth/register', {
+          method: 'POST',
+          timeoutMs: 30000,
+          body: JSON.stringify({
+            name: name.trim(),
+            email: email.trim().toLowerCase(),
+            phone: fullPhone || undefined,
+            password,
+            confirmPassword,
+            acceptedTerms: true,
+            bloodGroup: bloodGroup || undefined,
+            allergies: allergies.trim() || undefined,
+            emergencyContactName: emergencyContactName.trim() || undefined,
+            emergencyContactPhone: emergencyContactPhone.trim() || undefined,
+            medicalNotes: medicalNotes.trim() || undefined,
+          }),
+        });
+        login(data.token, data.user);
+        setCreatedUser(data.user);
+        setStage('SUCCESS');
+      } catch (err: unknown) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Registration failed. Please review your details.',
+        );
+      }
+    };
+
     // Supabase Email OTP Registration (with graceful fallback to LifeLink OTP if Supabase host is unreachable)
-    // In Demo Mode (DEMO_MODE=true), skip OTP screen/calls and synchronize the immediate Supabase session directly.
+    // In Demo Mode (DEMO_MODE=true), skip OTP screen/calls and synchronize the immediate Supabase session directly,
+    // falling back to direct LifeLink backend registration if Supabase requires email confirmation.
     if ((demoModeEnabled || verificationMethod === 'EMAIL') && isSupabaseConfigured() && supabase) {
       let fallBackToLocalOtp = false;
       const signupEmail = demoModeEnabled ? email.trim().toLowerCase() : identifier;
@@ -261,6 +294,11 @@ export const Register: React.FC = () => {
 
           const signInMsg = (existingSignInErr?.message || '').toLowerCase();
           if (signInMsg.includes('not confirmed') || signInMsg.includes('email_not_confirmed')) {
+            if (demoModeEnabled) {
+              await registerViaBackendFallback();
+              setLoading(false);
+              return;
+            }
             setOtpTargetIdentifier(signupEmail);
             setMaskedRecipient(maskEmailAddress(signupEmail));
             setProviderConfigured(true);
@@ -280,7 +318,12 @@ export const Register: React.FC = () => {
         }
 
         if (sbError) {
-          if (!demoModeEnabled && isNetworkError(sbError)) {
+          if (demoModeEnabled) {
+            await registerViaBackendFallback();
+            setLoading(false);
+            return;
+          }
+          if (isNetworkError(sbError)) {
             fallBackToLocalOtp = true;
           } else {
             setError(sbError.message);
@@ -308,7 +351,8 @@ export const Register: React.FC = () => {
           setLoading(false);
           return;
         } else if (demoModeEnabled) {
-          // Demo Mode: attempt immediate password sign-in when Confirm email is OFF in the demo Supabase project
+          // Demo Mode: attempt immediate password sign-in when Confirm email is OFF in the demo Supabase project;
+          // if Confirm email is ON, fall back to direct LifeLink backend registration.
           const { data: signInData, error: signInErr } =
             await supabase.auth.signInWithPassword({
               email: signupEmail,
@@ -334,9 +378,7 @@ export const Register: React.FC = () => {
             setLoading(false);
             return;
           }
-          setError(
-            'Demo signup requires "Confirm email" to be turned OFF in the isolated demo Supabase project (Authentication -> Providers -> Email). Disable it for the demo project and retry.',
-          );
+          await registerViaBackendFallback();
           setLoading(false);
           return;
         } else {
@@ -353,7 +395,12 @@ export const Register: React.FC = () => {
           return;
         }
       } catch (sbEx: unknown) {
-        if (!demoModeEnabled && isNetworkError(sbEx)) {
+        if (demoModeEnabled) {
+          await registerViaBackendFallback();
+          setLoading(false);
+          return;
+        }
+        if (isNetworkError(sbEx)) {
           fallBackToLocalOtp = true;
         } else {
           setError(
@@ -373,7 +420,7 @@ export const Register: React.FC = () => {
     }
 
     if (demoModeEnabled) {
-      setError('Demo email signup requires Supabase Auth to be configured on the frontend.');
+      await registerViaBackendFallback();
       setLoading(false);
       return;
     }

@@ -480,7 +480,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     endpoint: string,
     options: RequestInit & { timeoutMs?: number; skipRetry?: boolean } = {}
   ) => {
-    const { timeoutMs = 12000, skipRetry = false, ...fetchOptions } = options;
+    const { timeoutMs = 25000, skipRetry = false, ...fetchOptions } = options;
     const method = (fetchOptions.method || 'GET').toUpperCase();
     const isIdempotentMethod = method === 'GET' || method === 'HEAD';
     const maxRetries = isIdempotentMethod && !skipRetry ? 2 : 0;
@@ -492,6 +492,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const isPublicAuthEndpoint =
       endpoint.includes('/auth/login') ||
+      endpoint.includes('/auth/register') ||
       endpoint.includes('/auth/admin-login') ||
       endpoint.includes('/auth/super-admin-login') ||
       endpoint.includes('/auth/refresh') ||
