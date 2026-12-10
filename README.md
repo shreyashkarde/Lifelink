@@ -1,4 +1,4 @@
-# LifeLink 2.0 — Real-Time Emergency Response & Hospital Telemetry Platform
+# LifeLink  — Real-Time Emergency Response & Hospital Telemetry Platform
 
 <div align="center">
 
