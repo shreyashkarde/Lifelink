@@ -118,7 +118,7 @@ flowchart TD
 ## 📂 Repository Structure
 
 ```
-life-link/
+lifelink/
 ├── backend/
 │   ├── prisma/
 │   │   ├── migrations/             # 8 Production Prisma SQL migrations
@@ -171,8 +171,8 @@ life-link/
 
 ### Step 1: Clone the Repository
 ```bash
-git clone https://github.com/Shouryachoure/Life-link.git
-cd Life-link
+git clone https://github.com/shreyashkarde/Lifelink.git
+cd Lifelink
 ```
 
 ### Step 2: Install Dependencies
