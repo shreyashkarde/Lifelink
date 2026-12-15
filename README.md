@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/shreyashkarde/Lifelink/main/frontend/public/splash_hero.png" alt="LifeLink Banner" width="100%" />
-
 # 🚑 LifeLink
 
 ### Real-Time Emergency Response & Hospital Telemetry Platform
